@@ -49,6 +49,9 @@ func (s seatbeltBackend) Run(ctx context.Context, req Request, stdout, stderr io
 	sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", cmdAbs))
 	sb.WriteString("(allow sysctl-read)\n")
 
+	// Resolving any absolute path starts at the root directory entry. Without this read, dyld aborts the sandboxed process (SIGABRT, exit 134)
+	// on current macOS releases and nothing can run at all. Only the root directory itself, not its contents.
+	sb.WriteString("(allow file-read* (literal \"/\"))\n")
 	// Allow reading system trees, artifact dir, and workspace
 	for _, sysPath := range []string{"/usr", "/bin", "/sbin", "/lib", "/System", "/Library", "/private/var", "/tmp"} {
 		if _, err := os.Stat(sysPath); err == nil {

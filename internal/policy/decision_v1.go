@@ -2,18 +2,12 @@ package policy
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"time"
 )
 
@@ -69,20 +63,38 @@ func pae(payloadType string, payload []byte) []byte {
 
 // extractEnvelope accepts the bare envelope or skgate's evaluate response (the envelope under "signed_decision"), never both.
 func extractEnvelope(data []byte) (DecisionEnvelopeV1, error) {
+	return extractEnvelopeField(data, "signed_decision")
+}
+
+// extractEnvelopeField is extractEnvelope for a response that carries the envelope under another member (signed_authorization, signed_status, ...).
+func extractEnvelopeField(data []byte, field string) (DecisionEnvelopeV1, error) {
 	var top struct {
-		PayloadType    *string          `json:"payloadType"`
-		SignedDecision *json.RawMessage `json:"signed_decision"`
+		PayloadType    *string
+		SignedDecision *json.RawMessage
+	}
+	var members map[string]json.RawMessage
+	if len(data) <= maxDecisionBytes {
+		_ = json.Unmarshal(data, &members)
+	}
+	if v, ok := members[field]; ok {
+		top.SignedDecision = &v
+	}
+	if v, ok := members["payloadType"]; ok {
+		var str string
+		if json.Unmarshal(v, &str) == nil {
+			top.PayloadType = &str
+		}
 	}
 	if len(data) > maxDecisionBytes {
 		return DecisionEnvelopeV1{}, errors.New("decision file is too large")
 	}
-	if err := json.Unmarshal(data, &top); err != nil {
-		return DecisionEnvelopeV1{}, fmt.Errorf("decision is not JSON: %w", err)
+	if members == nil {
+		return DecisionEnvelopeV1{}, errors.New("decision is not a JSON object")
 	}
 	raw := data
 	switch {
 	case top.PayloadType != nil && top.SignedDecision != nil:
-		return DecisionEnvelopeV1{}, errors.New("ambiguous decision: both an envelope and signed_decision are present")
+		return DecisionEnvelopeV1{}, fmt.Errorf("ambiguous document: both an envelope and %s are present", field)
 	case top.SignedDecision != nil:
 		raw = *top.SignedDecision
 	case top.PayloadType == nil:
@@ -99,9 +111,9 @@ func extractEnvelope(data []byte) (DecisionEnvelopeV1, error) {
 
 // VerifyDecisionV1 returns the decision only if every check passes. Fail closed: no key, no signature, wrong type, another environment, another
 // artifact, expired, or an implausible lifetime is an error. `artifactDigest` is the digest of the directory about to run.
-func VerifyDecisionV1(data []byte, pub ed25519.PublicKey, expectedEnvironment, artifactDigest string, now time.Time) (DecisionPayloadV1, error) {
+func VerifyDecisionV1(data []byte, ks KeySet, expectedEnvironment, artifactDigest string, now time.Time) (DecisionPayloadV1, error) {
 	var zero DecisionPayloadV1
-	if len(pub) != ed25519.PublicKeySize {
+	if ks.Empty() {
 		return zero, errors.New("no trusted skgate public key configured: an unsigned decision is not accepted")
 	}
 	if expectedEnvironment == "" {
@@ -114,24 +126,12 @@ func VerifyDecisionV1(data []byte, pub ed25519.PublicKey, expectedEnvironment, a
 	if err != nil {
 		return zero, err
 	}
-	if env.PayloadType != DecisionPayloadType {
-		return zero, fmt.Errorf("decision payloadType %q is not %q", env.PayloadType, DecisionPayloadType)
+	if env.PayloadType == AuthorizationPayloadType {
+		return zero, errors.New("this is an execution authorization, not an admission decision")
 	}
-	raw, err := base64.StdEncoding.Strict().DecodeString(env.Payload)
-	if err != nil || len(raw) == 0 {
-		return zero, errors.New("decision payload is not canonical base64")
-	}
-	signed := pae(env.PayloadType, raw)
-	valid := false
-	for _, s := range env.Signatures {
-		sig, err := base64.StdEncoding.Strict().DecodeString(s.Sig)
-		if err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(pub, signed, sig) {
-			valid = true
-			break
-		}
-	}
-	if !valid {
-		return zero, errors.New("skgate decision signature verification failed")
+	raw, key, err := ks.verify(env, DecisionPayloadType, now)
+	if err != nil {
+		return zero, fmt.Errorf("skgate decision: %w", err)
 	}
 	// From here on the bytes are authentic; they are still parsed strictly.
 	if err := rejectDuplicateMembers(raw); err != nil {
@@ -155,7 +155,7 @@ func VerifyDecisionV1(data []byte, pub ed25519.PublicKey, expectedEnvironment, a
 	if p.DecisionID == "" {
 		return zero, errors.New("decision has no decision_id")
 	}
-	if p.KeyID != "" && p.KeyID != KeyIDOf(pub) {
+	if p.KeyID != "" && p.KeyID != key.KeyID {
 		return zero, errors.New("decision names another signing key")
 	}
 	if p.Environment != expectedEnvironment {
@@ -230,57 +230,4 @@ func rejectDuplicateMembers(b []byte) error {
 		return err
 	}
 	return walk()
-}
-
-// CheckDecisionStatus asks skgate whether the decision is still valid (not revoked, quarantined or expired). Fail closed: any error, any status
-// other than valid, or an answer about another decision refuses. The bearer token is only sent over https or to a loopback host.
-func CheckDecisionStatus(ctx context.Context, client *http.Client, baseURL, token string, d DecisionPayloadV1) error {
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid skgate status url %q", baseURL)
-	}
-	if u.Scheme != "https" {
-		host := u.Hostname()
-		ip := net.ParseIP(host)
-		if u.Scheme != "http" || !(host == "localhost" || (ip != nil && ip.IsLoopback())) {
-			return errors.New("skgate status url must be https (http is only allowed to loopback)")
-		}
-	}
-	if token == "" {
-		return errors.New("a skgate bearer token is required for the status check")
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.JoinPath("api", "v1", "decisions", d.DecisionID, "status").String(), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("skgate status check failed: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if err != nil {
-		return fmt.Errorf("skgate status check failed: %w", err)
-	}
-	var st struct {
-		DecisionID     string `json:"decision_id"`
-		Status         string `json:"status"`
-		Valid          bool   `json:"valid"`
-		ArtifactDigest string `json:"artifact_digest"`
-		Environment    string `json:"environment"`
-	}
-	if err := json.Unmarshal(body, &st); err != nil {
-		return fmt.Errorf("skgate status answer (HTTP %d) is not JSON", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK || !st.Valid || st.Status != "valid" {
-		return fmt.Errorf("skgate reports the decision as %q (HTTP %d): refusing", st.Status, resp.StatusCode)
-	}
-	if st.DecisionID != d.DecisionID || st.ArtifactDigest != d.ArtifactDigest || st.Environment != d.Environment {
-		return errors.New("skgate status answer is about another decision")
-	}
-	return nil
 }

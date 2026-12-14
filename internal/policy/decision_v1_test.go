@@ -1,15 +1,10 @@
 package policy
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +58,7 @@ func sign(t *testing.T, s signer, mutate func(map[string]any)) []byte {
 
 func TestVerifyDecisionV1Accepts(t *testing.T) {
 	s := newSigner(t)
-	d, err := VerifyDecisionV1(sign(t, s, nil), s.pub, "production", dig, now)
+	d, err := VerifyDecisionV1(sign(t, s, nil), SingleKey(s.pub), "production", dig, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +69,7 @@ func TestVerifyDecisionV1Accepts(t *testing.T) {
 	var env map[string]any
 	_ = json.Unmarshal(sign(t, s, nil), &env)
 	wrapped, _ := json.Marshal(map[string]any{"decision": "ALLOW", "signed_decision": env})
-	if _, err := VerifyDecisionV1(wrapped, s.pub, "production", dig, now); err != nil {
+	if _, err := VerifyDecisionV1(wrapped, SingleKey(s.pub), "production", dig, now); err != nil {
 		t.Fatalf("wrapped form: %v", err)
 	}
 }
@@ -130,80 +125,18 @@ func TestVerifyDecisionV1FailsClosed(t *testing.T) {
 		"not json":               {[]byte("{"), s.pub, "production", dig},
 	}
 	for name, c := range cases {
-		if _, err := VerifyDecisionV1(c.data, c.key, c.env, c.dig, now); err == nil {
+		if _, err := VerifyDecisionV1(c.data, ksOf(c.key), c.env, c.dig, now); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := VerifyDecisionV1(good, s.pub, "production", dig, now); err != nil {
+	if _, err := VerifyDecisionV1(good, SingleKey(s.pub), "production", dig, now); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestLoadProductionPolicy(t *testing.T) {
-	s := newSigner(t)
-	path := filepath.Join(t.TempDir(), "decision.json")
-	if err := os.WriteFile(path, sign(t, s, nil), 0o600); err != nil {
-		t.Fatal(err)
+func ksOf(k ed25519.PublicKey) KeySet {
+	if k == nil {
+		return KeySet{}
 	}
-	pol, d, err := LoadProductionPolicy(path, s.pub, "production", dig, now)
-	if err != nil || pol.ArtifactDigest != dig || d.DecisionID != "dec-1" {
-		t.Fatalf("%v %+v", err, pol)
-	}
-	if _, _, err := LoadProductionPolicy(path, nil, "production", dig, now); err == nil {
-		t.Fatal("a production policy was loaded without any trusted key")
-	}
-	forged := `{"decision":"ALLOW","environment":"production","runtime_policy":{"schema_version":"1.0.0","artifact_digest":"` + dig + `","allowed_commands":["sh"],"allow_network":true,"timeout_seconds":5,"max_output_bytes":1024}}`
-	_ = os.WriteFile(path, []byte(forged), 0o600)
-	if _, _, err := LoadProductionPolicy(path, s.pub, "production", dig, now); err == nil {
-		t.Fatal("the unsigned ALLOW text was accepted")
-	}
-}
-
-func TestCheckDecisionStatus(t *testing.T) {
-	d := DecisionPayloadV1{DecisionID: "dec-1", ArtifactDigest: dig, Environment: "production"}
-	answer := func(code int, body string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer tok" || r.URL.Path != "/api/v1/decisions/dec-1/status" {
-				w.WriteHeader(401)
-				return
-			}
-			w.WriteHeader(code)
-			_, _ = w.Write([]byte(body))
-		}))
-	}
-	ok := answer(200, `{"decision_id":"dec-1","status":"valid","valid":true,"artifact_digest":"`+dig+`","environment":"production"}`)
-	defer ok.Close()
-	if err := CheckDecisionStatus(context.Background(), nil, ok.URL, "tok", d); err != nil {
-		t.Fatalf("valid decision refused: %v", err)
-	}
-	if err := CheckDecisionStatus(context.Background(), nil, ok.URL, "wrong", d); err == nil {
-		t.Error("bad token accepted")
-	}
-	if err := CheckDecisionStatus(context.Background(), nil, ok.URL, "", d); err == nil {
-		t.Error("no token accepted")
-	}
-	for name, body := range map[string]string{
-		"revoked":      `{"decision_id":"dec-1","status":"revoked","valid":false,"artifact_digest":"` + dig + `","environment":"production"}`,
-		"valid flag":   `{"decision_id":"dec-1","status":"revoked","valid":true,"artifact_digest":"` + dig + `","environment":"production"}`,
-		"other id":     `{"decision_id":"dec-2","status":"valid","valid":true,"artifact_digest":"` + dig + `","environment":"production"}`,
-		"other digest": `{"decision_id":"dec-1","status":"valid","valid":true,"artifact_digest":"sha256:` + strings.Repeat("e", 64) + `","environment":"production"}`,
-		"garbage":      `<html>`,
-	} {
-		srv := answer(200, body)
-		if err := CheckDecisionStatus(context.Background(), nil, srv.URL, "tok", d); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
-		srv.Close()
-	}
-	nf := answer(404, `{"decision_id":"dec-1","status":"unknown","valid":false}`)
-	defer nf.Close()
-	if err := CheckDecisionStatus(context.Background(), nil, nf.URL, "tok", d); err == nil {
-		t.Error("unknown decision accepted")
-	}
-	if err := CheckDecisionStatus(context.Background(), &http.Client{Timeout: 200 * time.Millisecond}, "http://203.0.113.9:8081", "tok", d); err == nil || !strings.Contains(err.Error(), "must be https") {
-		t.Errorf("the bearer token may only go over https or to loopback (refused before any connection): %v", err)
-	}
-	if err := CheckDecisionStatus(context.Background(), &http.Client{Timeout: 200 * time.Millisecond}, "http://127.0.0.1:1", "tok", d); err == nil {
-		t.Error("an unreachable skgate must refuse (fail closed)")
-	}
+	return SingleKey(k)
 }

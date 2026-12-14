@@ -31,10 +31,15 @@ type ResourceUsage struct {
 }
 
 type Receipt struct {
-	SchemaVersion      string            `json:"schema_version"`
-	ExecutionID        string            `json:"execution_id"`
-	ArtifactDigest     string            `json:"artifact_digest"`
-	DecisionID         string            `json:"decision_id,omitempty"`
+	SchemaVersion   string `json:"schema_version"`
+	ExecutionID     string `json:"execution_id"`
+	ArtifactDigest  string `json:"artifact_digest"`
+	DecisionID      string `json:"decision_id,omitempty"`
+	AuthorizationID string `json:"authorization_id,omitempty"`
+	RunID           string `json:"run_id,omitempty"`
+	AttemptID       string `json:"attempt_id,omitempty"`
+	// Aborted is set when the run was stopped from outside (revocation or a failed re-check at skgate).
+	Aborted            string            `json:"aborted,omitempty"`
 	PolicyDigest       string            `json:"policy_digest"`
 	WorkloadIdentity   *WorkloadIdentity `json:"workload_identity,omitempty"`
 	IsolationBackend   string            `json:"isolation_backend"`

@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -90,19 +89,6 @@ func Parse(b []byte) (Policy, error) {
 	return p, nil
 }
 
-// LoadProductionPolicy reads a signed Decision Contract v1 decision and returns the runtime policy only if the decision verifies against the
-// configured skgate key, is for this environment and for exactly artifactDigest (the digest of the directory about to run), and is unexpired.
-func LoadProductionPolicy(path string, pubKey ed25519.PublicKey, environment, artifactDigest string, now time.Time) (Policy, DecisionPayloadV1, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return Policy{}, DecisionPayloadV1{}, err
-	}
-	d, err := VerifyDecisionV1(b, pubKey, environment, artifactDigest, now)
-	if err != nil {
-		return Policy{}, DecisionPayloadV1{}, fmt.Errorf("production decision validation failed: %w", err)
-	}
-	return d.Policy, d, nil
-}
 func (p Policy) Validate() error {
 	if p.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unsupported schema_version %q", p.SchemaVersion)

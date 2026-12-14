@@ -31,7 +31,14 @@ type Request struct {
 	Production             bool
 	CaptureOutput          bool
 	SignKey                ed25519.PrivateKey
+	// Context, when set, bounds the run from outside (skrun cancels it when skgate revokes the decision mid-run). The policy timeout applies on top.
+	Context context.Context
+	// Binding is copied into the receipt: which skgate decision, execution authorization, run and attempt this execution was authorized by.
+	Binding Binding
 }
+
+// Binding ties an execution to the skgate objects that authorized it.
+type Binding struct{ DecisionID, AuthorizationID, RunID, AttemptID string }
 type Backend interface {
 	Name() string
 	Secure() bool
@@ -63,7 +70,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	started := time.Now().UTC()
-	rc = receipt.Receipt{SchemaVersion: receipt.SchemaVersion, ExecutionID: newID(), ArtifactDigest: req.Policy.ArtifactDigest, PolicyDigest: req.Policy.Digest(), StartedAt: started, Result: "FAILED", ExitCode: -1, DeniedActions: []receipt.DeniedAction{}}
+	rc = receipt.Receipt{SchemaVersion: receipt.SchemaVersion, ExecutionID: newID(), DecisionID: req.Binding.DecisionID, AuthorizationID: req.Binding.AuthorizationID, RunID: req.Binding.RunID, AttemptID: req.Binding.AttemptID, ArtifactDigest: req.Policy.ArtifactDigest, PolicyDigest: req.Policy.Digest(), StartedAt: started, Result: "FAILED", ExitCode: -1, DeniedActions: []receipt.DeniedAction{}}
 
 	defer func() {
 		if len(req.SignKey) > 0 {
@@ -136,7 +143,11 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		IsolationBackend: backend.Name(),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Policy.TimeoutSeconds)*time.Second)
+	parent := req.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(req.Policy.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out := &limitedBuffer{max: req.Policy.MaxOutputBytes}
 	errOut := &limitedBuffer{max: req.Policy.MaxOutputBytes}
@@ -162,7 +173,10 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	}
 
 	rc.OutputTruncated = out.truncated || errOut.truncated
-	rc.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+	rc.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil
+	if cause := context.Cause(parent); cause != nil && !errors.Is(cause, context.Canceled) {
+		rc.Aborted = cause.Error()
+	}
 	rc.FinishedAt = time.Now().UTC()
 	if err == nil {
 		rc.Result = "SUCCESS"
