@@ -178,4 +178,3 @@ func MaterializeSnapshot(sourceDir string) (string, string, func(), error) {
 
 	return snapshotDir, digest, cleanup, nil
 }
-
