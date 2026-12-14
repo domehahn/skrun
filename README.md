@@ -70,11 +70,13 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      -- echo "Hello Agent"
    ```
 
-4. **Execute in Production Isolation Mode with Signed Receipt**:
+4. **Execute in Production Isolation Mode with Signed Receipt** (the policy must be a skgate decision envelope: `ALLOW`, signed by the configured skgate key, for `--environment`, with a non-expired `expires_at` of at most 7 days; without `--skgate-key-file` production mode refuses to run):
    ```bash
    skrun exec \
      --production \
-     --policy /path/to/runtime-policy.json \
+     --skgate-key-file /path/to/skgate-ed25519-public.hex \
+     --environment production \
+     --policy /path/to/signed-skgate-decision.json \
      --artifact-dir examples/demo-artifact \
      --workspace . \
      --sign-key <HEX_ED25519_PRIVATE_KEY> \

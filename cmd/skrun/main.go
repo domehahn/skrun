@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/domehahn/skrun/internal/artifact"
 	"github.com/domehahn/skrun/internal/policy"
@@ -140,6 +141,7 @@ func execCmd(args []string) error {
 	skgateKeyFile := fs.String("skgate-key-file", "", "path to file containing hex-encoded skgate Ed25519 public key")
 	captureOutput := fs.Bool("capture-output", false, "capture raw stdout/stderr in receipt (defaults to false in production)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
+	environment := fs.String("environment", "production", "environment this runtime serves; a decision for another environment is refused (production mode)")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -163,7 +165,7 @@ func execCmd(args []string) error {
 	var pol policy.Policy
 	var err error
 	if *prod {
-		pol, err = policy.LoadProductionPolicy(*pp, skgatePubKey)
+		pol, err = policy.LoadProductionPolicy(*pp, skgatePubKey, *environment, time.Now())
 		if err != nil {
 			return fmt.Errorf("production mode policy validation failed: %w", err)
 		}

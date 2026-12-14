@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const SchemaVersion = "1.0.0"
@@ -60,6 +61,8 @@ type DecisionEnvelope struct {
 	RuntimePolicy *Policy `json:"runtime_policy"`
 	Signature     string  `json:"signature,omitempty"`
 	IssuedBy      string  `json:"issued_by,omitempty"`
+	// ExpiresAt (RFC 3339) bounds the lifetime of the decision. It is part of the signed bytes; production verification requires it.
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 func (env DecisionEnvelope) CanonicalBytes() ([]byte, error) {
@@ -68,12 +71,21 @@ func (env DecisionEnvelope) CanonicalBytes() ([]byte, error) {
 	return json.Marshal(clone)
 }
 
-func (env DecisionEnvelope) Verify(pubKey ed25519.PublicKey) error {
+// maxDecisionLifetime bounds how long a signed decision may be valid, whatever the signer wrote.
+const maxDecisionLifetime = 7 * 24 * time.Hour
+
+// Verify checks a skgate decision envelope for execution. Fail closed: a decision is only good if it is ALLOW, signed by the configured skgate key
+// (no key configured is an error, never "no check"), made for the environment this runtime serves, not expired and not issued for an unreasonably
+// long time. `now` is injected for tests.
+func (env DecisionEnvelope) Verify(pubKey ed25519.PublicKey, expectedEnvironment string, now time.Time) error {
 	if env.Decision != "ALLOW" {
 		return fmt.Errorf("skgate decision is %q, want ALLOW", env.Decision)
 	}
-	if len(pubKey) == 0 {
-		return nil
+	if len(pubKey) != ed25519.PublicKeySize {
+		return errors.New("no trusted skgate public key configured: an unsigned decision is not accepted")
+	}
+	if expectedEnvironment == "" || env.Environment != expectedEnvironment {
+		return fmt.Errorf("decision is for environment %q, this runtime serves %q", env.Environment, expectedEnvironment)
 	}
 	if env.Signature == "" {
 		return errors.New("skgate decision envelope is missing signature")
@@ -88,6 +100,19 @@ func (env DecisionEnvelope) Verify(pubKey ed25519.PublicKey) error {
 	}
 	if !ed25519.Verify(pubKey, data, sigBytes) {
 		return errors.New("skgate decision envelope signature verification failed")
+	}
+	if env.ExpiresAt == "" {
+		return errors.New("decision envelope has no expires_at: it would be valid forever")
+	}
+	exp, err := time.Parse(time.RFC3339, env.ExpiresAt)
+	if err != nil {
+		return errors.New("decision envelope expires_at is not RFC 3339")
+	}
+	if !now.Before(exp) {
+		return errors.New("skgate decision has expired")
+	}
+	if exp.Sub(now) > maxDecisionLifetime {
+		return errors.New("skgate decision claims a lifetime beyond the permitted maximum")
 	}
 	return nil
 }
@@ -118,7 +143,7 @@ func Parse(b []byte) (Policy, error) {
 	}
 	return p, nil
 }
-func LoadProductionPolicy(path string, pubKey ed25519.PublicKey) (Policy, error) {
+func LoadProductionPolicy(path string, pubKey ed25519.PublicKey, environment string, now time.Time) (Policy, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return Policy{}, err
@@ -127,7 +152,7 @@ func LoadProductionPolicy(path string, pubKey ed25519.PublicKey) (Policy, error)
 	if err := json.Unmarshal(b, &env); err != nil || env.RuntimePolicy == nil {
 		return Policy{}, fmt.Errorf("production mode requires a valid skgate decision envelope: %w", err)
 	}
-	if err := env.Verify(pubKey); err != nil {
+	if err := env.Verify(pubKey, environment, now); err != nil {
 		return Policy{}, fmt.Errorf("production decision envelope validation failed: %w", err)
 	}
 	if err := env.RuntimePolicy.Validate(); err != nil {
