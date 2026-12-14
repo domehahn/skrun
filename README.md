@@ -84,6 +84,10 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      -- ./my-skill-command
    ```
 
+   `--policy` must be a **Decision Contract v1** decision from skgate (see below). With `--skgate-status-url https://skgate.example --skgate-token-file token`
+   the decision is also re-checked for revocation at skgate right before running (fail closed: an unreachable skgate or a decision that is no longer
+   `valid` refuses the run). The older envelope format (Ed25519 over a re-marshalled struct) is gone: skgate never produced it.
+
 5. **Verify Cryptographically Signed Receipt**:
    ```bash
    skrun receipt verify --receipt /tmp/signed-receipt.json --key <HEX_ED25519_PUBLIC_KEY>
@@ -93,6 +97,27 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
    ```bash
    skrun doctor --production
    ```
+
+---
+
+## Decision Contract v1 (skgate -> skrun)
+
+In `--production` mode `--policy` is a signed skgate decision: a DSSE envelope (`payloadType application/vnd.skgate.decision.v1+json`) with an
+Ed25519 signature over the **raw payload bytes** (the PAE of type and payload, no re-marshalling), either the bare envelope or skgate's whole
+`/api/v1/evaluate` response (it is taken from `signed_decision`). `--skgate-key-file` holds skgate's public key in hex (`skgate keygen --pub-out`).
+skrun refuses unless:
+
+* the signature verifies with that key (no key configured is an error, never "no check") and the payload parses strictly (no unknown or duplicate members);
+* `schema_version` is `skgate.decision/v1`, `decision` is `ALLOW`, `audience` is `skrun`;
+* `environment` equals `--environment` (default `production`);
+* `expires_at` is in the future and at most 7 days away, `issued_at` is not in the future;
+* `artifact_digest` equals `runtime_policy.artifact_digest` **and the digest of the `--artifact-dir` about to run**;
+* `runtime_policy` (skrun's own policy shape) validates.
+
+The full field list is in skgate's `docs/DECISION_CONTRACT.md`. The cross-repo test `internal/policy/skgate_contract_test.go` builds skgate from a
+checkout (`SKGATE_SRC`, default `../skgate`), runs `skgate serve --production` on a loopback port, obtains a real decision and verifies it here;
+it is skipped, with a message, only when no skgate checkout exists. Replay: a decision is bound to one digest and one environment and expires;
+one-time use would need a consumed-id ledger, which skrun does not keep.
 
 ---
 

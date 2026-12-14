@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -140,6 +141,8 @@ func execCmd(args []string) error {
 	signKeyFile := fs.String("sign-key-file", "", "path to file containing hex-encoded Ed25519 private key")
 	skgateKeyFile := fs.String("skgate-key-file", "", "path to file containing hex-encoded skgate Ed25519 public key")
 	captureOutput := fs.Bool("capture-output", false, "capture raw stdout/stderr in receipt (defaults to false in production)")
+	statusURL := fs.String("skgate-status-url", "", "skgate base URL; with --production the decision is re-checked for revocation before running (fail closed)")
+	statusTokenFile := fs.String("skgate-token-file", "", "file with the bearer token for --skgate-status-url (default: env SKRUN_SKGATE_TOKEN)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
 	environment := fs.String("environment", "production", "environment this runtime serves; a decision for another environment is refused (production mode)")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -162,23 +165,41 @@ func execCmd(args []string) error {
 		skgatePubKey = ed25519.PublicKey(pubBytes)
 	}
 
+	// The digest of the directory that is about to run is computed first: a production decision is bound to exactly it.
+	got, err := artifact.DigestDirectory(*art)
+	if err != nil {
+		return fmt.Errorf("artifact integrity: %w", err)
+	}
 	var pol policy.Policy
-	var err error
 	if *prod {
-		pol, err = policy.LoadProductionPolicy(*pp, skgatePubKey, *environment, time.Now())
+		var dec policy.DecisionPayloadV1
+		pol, dec, err = policy.LoadProductionPolicy(*pp, skgatePubKey, *environment, got, time.Now())
 		if err != nil {
 			return fmt.Errorf("production mode policy validation failed: %w", err)
 		}
+		if *statusURL != "" {
+			token := os.Getenv("SKRUN_SKGATE_TOKEN")
+			if *statusTokenFile != "" {
+				tb, err := os.ReadFile(*statusTokenFile)
+				if err != nil {
+					return fmt.Errorf("failed to read --skgate-token-file: %w", err)
+				}
+				token = strings.TrimSpace(string(tb))
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := policy.CheckDecisionStatus(ctx, nil, *statusURL, token, dec); err != nil {
+				return fmt.Errorf("decision revocation check: %w", err)
+			}
+		}
 	} else {
+		if *statusURL != "" {
+			return errors.New("--skgate-status-url is only meaningful with --production")
+		}
 		pol, err = policy.Load(*pp)
 		if err != nil {
 			return err
 		}
-	}
-
-	got, err := artifact.DigestDirectory(*art)
-	if err != nil {
-		return fmt.Errorf("artifact integrity: %w", err)
 	}
 	if got != pol.ArtifactDigest {
 		return fmt.Errorf("artifact digest mismatch: policy=%s actual=%s", pol.ArtifactDigest, got)
