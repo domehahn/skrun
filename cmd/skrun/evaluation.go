@@ -24,6 +24,8 @@ type evalExecArgs struct {
 	authorizationFile, keyFile, replayDir, runnerKeyID, environment  string
 	runID, receiptPath, signKeyFile, artifactDir, workspace, pkgFile string
 	captureOutput                                                    bool
+	attemptID                                                        string
+	narrow                                                           evaluation.Narrow
 	// flags that belong to other modes and must be absent
 	conflicting []string
 }
@@ -61,7 +63,13 @@ func execEvaluation(a evalExecArgs, cmdArgs []string, digest string) error {
 		return fmt.Errorf("--run-id %q is not the run the authorization is bound to (%q)", a.runID, ea.Payload.RunID)
 	}
 	command := cmdArgs[0]
-	pol := ea.Profile(command)
+	pol, err := ea.NarrowedProfile(command, a.narrow)
+	if err != nil {
+		return fmt.Errorf("evaluation authorization refused: %w", err)
+	}
+	if a.attemptID == "" {
+		return errors.New("--evaluation requires --attempt-id (unique per execution: every case of the specification is one execution)")
+	}
 	if !pol.AllowsCommand(filepath.Base(command)) { // always true by construction; kept so a future change cannot silently drop the check
 		return fmt.Errorf("command %q is not allowed", command)
 	}
@@ -74,7 +82,7 @@ func execEvaluation(a evalExecArgs, cmdArgs []string, digest string) error {
 		}
 	}
 	// Single use: spent BEFORE anything starts, a crash afterwards does not unconsume it.
-	if err := (evaluation.ReplayStore{Dir: a.replayDir}).Consume(ea.Payload.AuthorizationID); err != nil {
+	if err := (evaluation.ReplayStore{Dir: a.replayDir}).Consume(ea.Payload.AuthorizationID, a.attemptID, ea.Payload.Capabilities.Limits.MaxExecutions); err != nil {
 		return fmt.Errorf("evaluation authorization not consumed, refusing to run: %w", err)
 	}
 	fmt.Printf("evaluation authorization: %s task: %s run: %s\n", ea.Payload.AuthorizationID, ea.Payload.TaskID, ea.Payload.RunID)
@@ -97,7 +105,7 @@ func execEvaluation(a evalExecArgs, cmdArgs []string, digest string) error {
 		Production: true, AllowUnpinned: true, // the sandbox is the production-grade one; the binary is recorded (path, sha256) in the receipt instead of pinned
 		CaptureOutput: a.captureOutput, SignKey: ed25519.PrivateKey(keyBytes), Usage: &usage,
 		Mode: receipt.ModeEvaluation, EvaluationAuthorizationID: ea.Payload.AuthorizationID, EvaluationAuthorizationDigest: ea.Digest,
-		Binding: run.Binding{RunID: ea.Payload.RunID},
+		Binding: run.Binding{RunID: ea.Payload.RunID, AttemptID: a.attemptID},
 		Context: context.Background(),
 	}
 	if _, lerr := exec.LookPath(command); lerr != nil {

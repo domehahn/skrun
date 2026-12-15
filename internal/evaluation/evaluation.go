@@ -48,6 +48,9 @@ type Limits struct {
 	MaxPIDs        int   `json:"max_pids"`
 	MaxOutputBytes int64 `json:"max_output_bytes"`
 	MaxCPUSeconds  int   `json:"max_cpu_seconds"`
+	// MaxExecutions is how many sandbox executions (one per case of the specification) this single Evaluation Authorization pays for; each
+	// execution spends one use of the ledger (attempt id), and the (max_executions+1)th is refused.
+	MaxExecutions int `json:"max_executions"`
 }
 
 type Capabilities struct {
@@ -88,7 +91,7 @@ var (
 	idRe     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
-	ErrReplay = errors.New("evaluation authorization was already used")
+	ErrReplay = errors.New("evaluation authorization was already used (every execution it pays for is spent, or this attempt already ran)")
 )
 
 // Verified is a validated Evaluation Authorization.
@@ -218,7 +221,7 @@ func (c *Capabilities) validate() error {
 	}
 	l := c.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||
-		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 {
+		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 || l.MaxExecutions < 1 || l.MaxExecutions > 256 {
 		return errors.New("limits missing or outside the permitted range")
 	}
 	return nil
@@ -227,42 +230,97 @@ func (c *Capabilities) validate() error {
 // Profile is the runtime policy skrun FORCES for an evaluation run, derived from the authorization only: the artifact is read-only, the workspace
 // is writable only when the authorization says so, no network, no secrets, a cleared environment and the limits of the authorization.
 func (v *Verified) Profile(command string) policy.Policy {
+	p, _ := v.NarrowedProfile(command, Narrow{})
+	return p
+}
+
+// Narrow lets the runner ask for LESS than the authorization grants for one execution (a case with a shorter timeout, a smaller memory budget, a
+// read-only workspace). Zero values mean "as granted"; a value above the grant is refused, never clamped silently.
+type Narrow struct {
+	TimeoutSeconds   int
+	MaxOutputBytes   int64
+	MaxMemoryMB      int
+	MaxPIDs          int
+	NoWorkspaceWrite bool
+}
+
+// NarrowedProfile is Profile with the per-execution narrowing applied.
+func (v *Verified) NarrowedProfile(command string, n Narrow) (policy.Policy, error) {
 	c := v.Payload.Capabilities
+	l := c.Limits
+	pick := func(name string, want, granted int64) (int64, error) {
+		if want == 0 {
+			return granted, nil
+		}
+		if want < 0 || want > granted {
+			return 0, fmt.Errorf("%s %d exceeds the authorization (%d)", name, want, granted)
+		}
+		return want, nil
+	}
+	var err error
+	var t, o, m, pi int64
+	if t, err = pick("timeout_seconds", int64(n.TimeoutSeconds), int64(l.TimeoutSeconds)); err != nil {
+		return policy.Policy{}, err
+	}
+	if o, err = pick("max_output_bytes", n.MaxOutputBytes, l.MaxOutputBytes); err != nil {
+		return policy.Policy{}, err
+	}
+	if m, err = pick("max_memory_mb", int64(n.MaxMemoryMB), int64(l.MaxMemoryMB)); err != nil {
+		return policy.Policy{}, err
+	}
+	if pi, err = pick("max_pids", int64(n.MaxPIDs), int64(l.MaxPIDs)); err != nil {
+		return policy.Policy{}, err
+	}
 	return policy.Policy{
 		SchemaVersion:       policy.SchemaVersion,
 		ArtifactDigest:      v.Payload.ArtifactDigest,
 		AllowedCommands:     []string{filepath.Base(command)},
 		AllowedSecrets:      []string{},
-		AllowWorkspaceWrite: c.WorkspaceWrite,
+		AllowWorkspaceWrite: c.WorkspaceWrite && !n.NoWorkspaceWrite,
 		AllowNetwork:        false,
-		TimeoutSeconds:      c.Limits.TimeoutSeconds,
-		MaxOutputBytes:      c.Limits.MaxOutputBytes,
+		TimeoutSeconds:      int(t),
+		MaxOutputBytes:      o,
 		ResourceLimits: &policy.ResourceLimits{
-			MaxMemoryMB: c.Limits.MaxMemoryMB, MaxPIDs: c.Limits.MaxPIDs, MaxCPUSeconds: c.Limits.MaxCPUSeconds,
+			MaxMemoryMB: int(m), MaxPIDs: int(pi), MaxCPUSeconds: l.MaxCPUSeconds,
 			MaxFDs: 256,
 		},
-	}
+	}, nil
 }
 
-// ReplayStore makes an Evaluation Authorization single use. Consuming is an atomic exclusive create of one file per authorization id; a crash after
-// Consume does not unconsume (the use is spent before anything runs).
+// ReplayStore is the ledger of spent uses. One Evaluation Authorization pays for max_executions sandbox executions (one per case); every execution
+// presents an attempt id and spends one numbered use slot with an exclusive create, so no use can be spent twice, the (max_executions+1)th execution
+// is refused, and the same attempt id can never run twice. Crash safe: a use spent before the command starts is never given back.
 type ReplayStore struct{ Dir string }
 
-func (r ReplayStore) Consume(id string) error {
-	if r.Dir == "" || !idRe.MatchString(id) {
-		return errors.New("replay store not configured (--evaluation-replay-dir) or authorization id invalid")
+func (r ReplayStore) Consume(id, attempt string, maxExecutions int) error {
+	if r.Dir == "" || !idRe.MatchString(id) || !idRe.MatchString(attempt) || maxExecutions < 1 || maxExecutions > 256 {
+		return errors.New("replay store not configured (--evaluation-replay-dir), or authorization id, attempt id or max_executions invalid")
 	}
-	if err := os.MkdirAll(r.Dir, 0o700); err != nil {
+	dir := filepath.Join(r.Dir, id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(r.Dir, id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// the attempt id is spent first: the same attempt can never run twice, whatever slot it would get
+	af, err := os.OpenFile(filepath.Join(dir, "attempt-"+attempt), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
 			return ErrReplay
 		}
 		return err
 	}
-	return f.Close()
+	_ = af.Close()
+	for i := 1; i <= maxExecutions; i++ {
+		f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("use-%03d", i)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return err
+		}
+		_, _ = f.WriteString(attempt + "\n")
+		return f.Close()
+	}
+	return ErrReplay
 }
 
 // RunnerKeyID is the key id (sha256:<hex of the raw public key>) skeval uses for its runner key.

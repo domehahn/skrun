@@ -33,6 +33,7 @@ type evalEnv struct {
 	recvKey    string
 	recvPub    ed25519.PublicKey
 	receiptOut string
+	attempts   int
 }
 
 func newEvalEnv(t *testing.T) *evalEnv {
@@ -72,7 +73,7 @@ func (e *evalEnv) payload(mut func(map[string]any)) map[string]any {
 		"issued_at": now.Add(-time.Minute).Format(time.RFC3339), "expires_at": now.Add(20 * time.Minute).Format(time.RFC3339),
 		"capabilities": map[string]any{"network": "none", "secrets": []string{}, "production_data": false, "host_credentials": false, "docker_socket": false,
 			"workspace_write": false, "model": "scripted",
-			"limits": map[string]any{"timeout_seconds": 20, "max_memory_mb": 512, "max_pids": 200, "max_output_bytes": 1 << 16, "max_cpu_seconds": 20}},
+			"limits": map[string]any{"timeout_seconds": 20, "max_memory_mb": 512, "max_pids": 200, "max_output_bytes": 1 << 16, "max_cpu_seconds": 20, "max_executions": 3}},
 		"grants":    map[string]any{"execution": false, "admission": false, "promotion": false},
 		"issued_by": "assurance-authority", "key_id": policy.KeyIDOf(e.authPriv.Public().(ed25519.PublicKey)),
 	}
@@ -98,6 +99,8 @@ func (e *evalEnv) exec(authFile string, extra []string, cmd ...string) error {
 	args := []string{"--evaluation", "--evaluation-authorization", authFile, "--evaluation-key-file", e.keyFile, "--evaluation-replay-dir", e.replay,
 		"--runner-key-id", e.runnerID, "--environment", "assurance-eval", "--artifact-dir", e.art, "--workspace", e.ws, "--receipt", e.receiptOut,
 		"--sign-key-file", e.recvKey, "--capture-output"}
+	e.attempts++
+	args = append(args, "--attempt-id", fmt.Sprintf("attempt-%d", e.attempts))
 	args = append(args, extra...)
 	args = append(args, "--")
 	args = append(args, cmd...)
@@ -106,8 +109,17 @@ func (e *evalEnv) exec(authFile string, extra []string, cmd ...string) error {
 }
 
 func (e *evalEnv) spent() int {
-	ents, _ := os.ReadDir(e.replay)
-	return len(ents)
+	n := 0
+	dirs, _ := os.ReadDir(e.replay)
+	for _, d := range dirs {
+		ents, _ := os.ReadDir(filepath.Join(e.replay, d.Name()))
+		for _, f := range ents {
+			if strings.HasPrefix(f.Name(), "use-") {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // Everything the section 4 rules and the evaluation profile refuse is refused BEFORE the use is spent and before anything runs (any OS).
@@ -310,33 +322,53 @@ func TestEvaluationRunInTheRealSandbox(t *testing.T) {
 
 func (e *evalEnv) signPub() ed25519.PublicKey { return e.recvPub }
 
-// A spent authorization cannot run again: not from the same process, not from another invocation, not after the first run crashed.
-func TestEvaluationAuthorizationIsSingleUseInTheRealSandbox(t *testing.T) {
+// One authorization pays for max_executions executions (3 here), each with its own attempt id; the 4th, and any repeated attempt, run nothing.
+func TestEvaluationAuthorizationBudgetIsEnforcedInTheRealSandbox(t *testing.T) {
 	requireLinuxSandbox(t)
 	e := newEvalEnv(t)
 	auth := e.write("ea.json", evaluation.PayloadType, e.payload(nil), e.authPriv)
-	if err := e.exec(auth, nil, "sh", "-c", "echo first"); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ {
-		err := e.exec(auth, nil, "sh", "-c", "echo SECOND > /workspace/second.txt; echo second")
-		if err == nil || !strings.Contains(err.Error(), "already used") {
-			t.Fatalf("replay %d: %v", i, err)
-		}
-		if _, serr := os.Stat(e.receiptOut); serr == nil {
-			t.Fatal("a replayed authorization produced a receipt")
+	for i := 0; i < 3; i++ {
+		if err := e.exec(auth, nil, "sh", "-c", "echo run"); err != nil {
+			t.Fatalf("execution %d: %v", i+1, err)
 		}
 	}
-	// a run that fails (non-zero exit) still spent the use
+	err := e.exec(auth, nil, "sh", "-c", "echo SHOULD-NOT-RUN > /workspace/x; echo fourth")
+	if err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("4th execution: %v", err)
+	}
+	if _, serr := os.Stat(e.receiptOut); serr == nil {
+		t.Fatal("a refused execution produced a receipt")
+	}
+	// the same attempt id again
+	e.attempts = 0
+	if err := e.exec(auth, nil, "sh", "-c", "echo again"); err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("repeated attempt: %v", err)
+	}
+	// a failing command still spent its use
 	failing := e.write("ea2.json", evaluation.PayloadType, e.payload(nil), e.authPriv)
 	if err := e.exec(failing, nil, "sh", "-c", "exit 3"); err == nil {
 		t.Fatal("expected the failing command to fail")
 	}
-	if rc := readReceipt(t, e); rc.ExitCode != 3 || rc.Mode != receipt.ModeEvaluation {
+	if rc := readReceipt(t, e); rc.ExitCode != 3 || rc.Mode != receipt.ModeEvaluation || rc.AttemptID == "" {
 		t.Fatalf("receipt of a failing run: %+v", rc)
 	}
-	if err := e.exec(failing, nil, "sh", "-c", "echo again"); err == nil || !strings.Contains(err.Error(), "already used") {
-		t.Fatalf("replay after a failed run: %v", err)
+}
+
+// Narrowing: a case may run with LESS than the authorization grants, never with more.
+func TestEvaluationNarrowingFlags(t *testing.T) {
+	requireLinuxSandbox(t)
+	e := newEvalEnv(t)
+	auth := e.write("ea.json", evaluation.PayloadType, e.payload(func(p map[string]any) { p["capabilities"].(map[string]any)["workspace_write"] = true }), e.authPriv)
+	if err := e.exec(auth, []string{"--narrow-timeout-seconds", "999"}, "sh", "-c", "true"); err == nil || !strings.Contains(err.Error(), "exceeds the authorization") {
+		t.Fatalf("narrowing above the grant: %v", err)
+	}
+	_ = e.exec(auth, []string{"--narrow-no-workspace-write"}, "sh", "-c", "echo x > /workspace/f 2>/dev/null && echo WRITABLE || echo readonly")
+	if rc := readReceipt(t, e); !strings.Contains(rc.Stdout, "readonly") {
+		t.Fatalf("narrowing to a read-only workspace: %q", rc.Stdout)
+	}
+	_ = e.exec(auth, []string{"--narrow-timeout-seconds", "1"}, "sh", "-c", "sleep 30")
+	if rc := readReceipt(t, e); !rc.TimedOut {
+		t.Fatalf("narrowed timeout not enforced: %+v", rc)
 	}
 }
 

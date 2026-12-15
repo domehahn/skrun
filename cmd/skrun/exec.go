@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skrun/internal/artifact"
+	"github.com/domehahn/skrun/internal/evaluation"
 	"github.com/domehahn/skrun/internal/gate"
 	"github.com/domehahn/skrun/internal/policy"
 	run "github.com/domehahn/skrun/internal/runtime"
@@ -56,6 +57,11 @@ func execCmd(args []string) error {
 	evalAuthz := fs.String("evaluation-authorization", "", "evaluation: the signed Evaluation Authorization (DSSE application/vnd.skeval.evaluation-authorization.v1+json)")
 	evalKeys := fs.String("evaluation-key-file", "", "evaluation: trusted evaluation-authorizer public key(s): hex key or JSON key set (never the skgate decision key)")
 	evalReplay := fs.String("evaluation-replay-dir", "", "evaluation: directory of the single-use ledger (one file per consumed authorization id)")
+	narrowTimeout := fs.Int("narrow-timeout-seconds", 0, "evaluation: run with a SHORTER timeout than the authorization grants (above the grant is refused)")
+	narrowOutput := fs.Int64("narrow-max-output-bytes", 0, "evaluation: smaller output limit than granted")
+	narrowMem := fs.Int("narrow-max-memory-mb", 0, "evaluation: smaller memory limit than granted")
+	narrowPIDs := fs.Int("narrow-max-pids", 0, "evaluation: smaller process limit than granted")
+	narrowNoWrite := fs.Bool("narrow-no-workspace-write", false, "evaluation: read-only workspace even if the authorization grants writes")
 	runnerKeyID := fs.String("runner-key-id", "", "evaluation: key id (sha256:<hex>) of the evaluation runner this invocation acts for; the authorization must be issued to it")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -76,14 +82,14 @@ func execCmd(args []string) error {
 	if *evalMode {
 		var conflicting []string
 		for name, set := range map[string]bool{"--production": *prod, "--policy": *pp != "", "--authorization": *authzFile != "", "--skgate-url": *gateURL != "",
-			"--skgate-key-file": *skgateKeyFile != "", "--skgate-token-file": *tokenFile != "", "--attempt-id": *attemptID != "", "--allow-unpinned-executables": *allowUnpinned} {
+			"--skgate-key-file": *skgateKeyFile != "", "--skgate-token-file": *tokenFile != "", "--allow-unpinned-executables": *allowUnpinned} {
 			if set {
 				conflicting = append(conflicting, name)
 			}
 		}
 		sortStrings(conflicting)
 		return execEvaluation(evalExecArgs{authorizationFile: *evalAuthz, keyFile: *evalKeys, replayDir: *evalReplay, runnerKeyID: *runnerKeyID, environment: *environment,
-			runID: *runID, receiptPath: *receiptPath, signKeyFile: *signKeyFile, artifactDir: *art, workspace: *workspace, pkgFile: *pkgFile, captureOutput: *captureOutput,
+			runID: *runID, attemptID: *attemptID, narrow: evaluation.Narrow{TimeoutSeconds: *narrowTimeout, MaxOutputBytes: *narrowOutput, MaxMemoryMB: *narrowMem, MaxPIDs: *narrowPIDs, NoWorkspaceWrite: *narrowNoWrite}, receiptPath: *receiptPath, signKeyFile: *signKeyFile, artifactDir: *art, workspace: *workspace, pkgFile: *pkgFile, captureOutput: *captureOutput,
 			conflicting: conflicting}, cmdArgs, got)
 	}
 

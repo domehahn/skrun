@@ -46,7 +46,7 @@ func (f fx) payload() map[string]any {
 		"issued_at": now.Add(-time.Minute).Format(time.RFC3339), "expires_at": now.Add(30 * time.Minute).Format(time.RFC3339),
 		"capabilities": map[string]any{"network": "none", "secrets": []string{}, "production_data": false, "host_credentials": false, "docker_socket": false,
 			"workspace_write": false, "model": "scripted",
-			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 256, "max_pids": 64, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30}},
+			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 256, "max_pids": 64, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 4}},
 		"grants":    map[string]any{"execution": false, "admission": false, "promotion": false},
 		"issued_by": "assurance-authority", "key_id": policy.KeyIDOf(f.priv.Public().(ed25519.PublicKey)),
 	}
@@ -127,29 +127,31 @@ func TestEveryRuleOfSection4RefusesWhenViolated(t *testing.T) {
 			p["issued_at"] = now.Format(time.RFC3339)
 			p["expires_at"] = now.Add(61 * time.Minute).Format(time.RFC3339)
 		}, "one hour"},
-		"purpose":                 {set("purpose", "execution"), "purpose"},
-		"schema":                  {set("schema_version", "skeval.evaluation-authorization/v2"), "schema_version"},
-		"key id lies":             {set("key_id", "sha256:"+strings.Repeat("7", 64)), "key_id"},
-		"grants execution":        {func(p map[string]any) { p["grants"].(map[string]any)["execution"] = true }, "grants no execution"},
-		"grants admission":        {func(p map[string]any) { p["grants"].(map[string]any)["admission"] = true }, "grants no execution"},
-		"grants promotion":        {func(p map[string]any) { p["grants"].(map[string]any)["promotion"] = true }, "grants no execution"},
-		"network any":             {cap("network", "any"), "network"},
-		"network stub-only":       {cap("network", "stub-only"), "stub-only"},
-		"secrets":                 {cap("secrets", []string{"TOKEN"}), "secrets"},
-		"production data":         {cap("production_data", true), "never granted"},
-		"host credentials":        {cap("host_credentials", true), "never granted"},
-		"docker socket":           {cap("docker_socket", true), "never granted"},
-		"unknown model":           {cap("model", "remote"), "model"},
-		"provider without budget": {cap("model", "provider"), "model_budget"},
-		"timeout too long":        {lim("timeout_seconds", 601), "limits"},
-		"memory too large":        {lim("max_memory_mb", 4097), "limits"},
-		"no pids limit":           {lim("max_pids", 0), "limits"},
-		"pids too large":          {lim("max_pids", 513), "limits"},
-		"output too large":        {lim("max_output_bytes", 17<<20), "limits"},
-		"no cpu limit":            {lim("max_cpu_seconds", 0), "limits"},
-		"bad spec digest":         {set("spec_digest", "sha256:abc"), "digest"},
-		"bad run id":              {set("run_id", "../x"), "plain identifiers"},
-		"unknown member":          {set("grants_everything", true), "unknown field"},
+		"purpose":                    {set("purpose", "execution"), "purpose"},
+		"schema":                     {set("schema_version", "skeval.evaluation-authorization/v2"), "schema_version"},
+		"key id lies":                {set("key_id", "sha256:"+strings.Repeat("7", 64)), "key_id"},
+		"grants execution":           {func(p map[string]any) { p["grants"].(map[string]any)["execution"] = true }, "grants no execution"},
+		"grants admission":           {func(p map[string]any) { p["grants"].(map[string]any)["admission"] = true }, "grants no execution"},
+		"grants promotion":           {func(p map[string]any) { p["grants"].(map[string]any)["promotion"] = true }, "grants no execution"},
+		"network any":                {cap("network", "any"), "network"},
+		"network stub-only":          {cap("network", "stub-only"), "stub-only"},
+		"secrets":                    {cap("secrets", []string{"TOKEN"}), "secrets"},
+		"production data":            {cap("production_data", true), "never granted"},
+		"host credentials":           {cap("host_credentials", true), "never granted"},
+		"docker socket":              {cap("docker_socket", true), "never granted"},
+		"unknown model":              {cap("model", "remote"), "model"},
+		"provider without budget":    {cap("model", "provider"), "model_budget"},
+		"timeout too long":           {lim("timeout_seconds", 601), "limits"},
+		"memory too large":           {lim("max_memory_mb", 4097), "limits"},
+		"no pids limit":              {lim("max_pids", 0), "limits"},
+		"pids too large":             {lim("max_pids", 513), "limits"},
+		"output too large":           {lim("max_output_bytes", 17<<20), "limits"},
+		"no cpu limit":               {lim("max_cpu_seconds", 0), "limits"},
+		"no execution budget":        {lim("max_executions", 0), "limits"},
+		"execution budget too large": {lim("max_executions", 257), "limits"},
+		"bad spec digest":            {set("spec_digest", "sha256:abc"), "digest"},
+		"bad run id":                 {set("run_id", "../x"), "plain identifiers"},
+		"unknown member":             {set("grants_everything", true), "unknown field"},
 	} {
 		p := f.payload()
 		c.mut(p)
@@ -203,33 +205,61 @@ func TestOnlyTheEvaluationAuthorizerMaySignAndOnlyThisPayloadTypeCounts(t *testi
 	}
 }
 
-func TestReplayStoreIsSingleUseAndSurvivesRestart(t *testing.T) {
-	dir := t.TempDir()
-	if err := (ReplayStore{Dir: dir}).Consume("ea-1"); err != nil {
+func TestNarrowedProfileOnlyNarrows(t *testing.T) {
+	f := newFx(t)
+	pl := f.payload()
+	pl["capabilities"].(map[string]any)["workspace_write"] = true
+	v, err := Verify(f.sign(PayloadType, pl), f.expect())
+	if err != nil {
 		t.Fatal(err)
 	}
-	// a second handle (a restart, another process) sees the spent use
-	if err := (ReplayStore{Dir: dir}).Consume("ea-1"); err != ErrReplay {
-		t.Fatalf("second consume: %v", err)
+	p, err := v.NarrowedProfile("sh", Narrow{TimeoutSeconds: 5, MaxOutputBytes: 100, MaxMemoryMB: 64, MaxPIDs: 8, NoWorkspaceWrite: true})
+	if err != nil || p.TimeoutSeconds != 5 || p.MaxOutputBytes != 100 || p.ResourceLimits.MaxMemoryMB != 64 || p.ResourceLimits.MaxPIDs != 8 || p.AllowWorkspaceWrite {
+		t.Fatalf("%+v %v", p, err)
 	}
-	if err := (ReplayStore{Dir: dir}).Consume("ea-2"); err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range []string{"", "../x", "a/b"} {
-		if err := (ReplayStore{Dir: dir}).Consume(bad); err == nil {
-			t.Errorf("id %q accepted", bad)
+	for name, n := range map[string]Narrow{"timeout": {TimeoutSeconds: 31}, "output": {MaxOutputBytes: 1<<20 + 1}, "memory": {MaxMemoryMB: 257}, "pids": {MaxPIDs: 65}, "negative": {TimeoutSeconds: -1}} {
+		if _, err := v.NarrowedProfile("sh", n); err == nil {
+			t.Errorf("%s: a value above the grant was accepted", name)
 		}
 	}
-	if err := (ReplayStore{}).Consume("ea-3"); err == nil {
+}
+
+func TestReplayStoreSpendsOneUsePerExecutionAndNeverTwice(t *testing.T) {
+	dir := t.TempDir()
+	r := ReplayStore{Dir: dir}
+	for i := 1; i <= 3; i++ {
+		if err := r.Consume("ea-1", fmt.Sprintf("attempt-%d", i), 3); err != nil {
+			t.Fatalf("use %d: %v", i, err)
+		}
+	}
+	if err := r.Consume("ea-1", "attempt-4", 3); err != ErrReplay {
+		t.Fatalf("the 4th execution of a 3-execution authorization: %v", err)
+	}
+	// the same attempt never runs twice, also through a fresh handle (restart / other process), and another authorization is independent
+	if err := (ReplayStore{Dir: dir}).Consume("ea-1", "attempt-1", 3); err != ErrReplay {
+		t.Fatalf("same attempt again: %v", err)
+	}
+	if err := (ReplayStore{Dir: dir}).Consume("ea-2", "attempt-1", 3); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct{ id, at string }{{"", "a"}, {"../x", "a"}, {"ea-3", ""}, {"ea-3", "../a"}} {
+		if err := r.Consume(bad.id, bad.at, 3); err == nil {
+			t.Errorf("%+v accepted", bad)
+		}
+	}
+	if err := r.Consume("ea-3", "a", 0); err == nil {
+		t.Error("no execution budget accepted")
+	}
+	if err := (ReplayStore{}).Consume("ea-3", "a", 1); err == nil {
 		t.Error("no replay dir accepted")
 	}
 }
 
-func TestConcurrentConsumersOfOneAuthorizationExactlyOneWins(t *testing.T) {
+func TestConcurrentExecutionsNeverExceedTheBudget(t *testing.T) {
 	dir := t.TempDir()
 	res := make(chan error, 32)
 	for i := 0; i < 32; i++ {
-		go func() { res <- (ReplayStore{Dir: dir}).Consume("ea-race") }()
+		go func(i int) { res <- (ReplayStore{Dir: dir}).Consume("ea-race", fmt.Sprintf("attempt-%d", i), 5) }(i)
 	}
 	wins := 0
 	for i := 0; i < 32; i++ {
@@ -239,7 +269,7 @@ func TestConcurrentConsumersOfOneAuthorizationExactlyOneWins(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if wins != 1 {
-		t.Fatalf("%d consumers won, want exactly 1", wins)
+	if wins != 5 {
+		t.Fatalf("%d executions were granted, want exactly 5", wins)
 	}
 }

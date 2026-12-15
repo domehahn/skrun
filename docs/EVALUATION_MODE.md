@@ -36,11 +36,16 @@ valid now, lifetime at most one hour; every `grants` value false; no secrets, no
 all limits present and inside the ranges; unknown and duplicate JSON members refused. `--package` additionally checks that the archive has the EA's
 `package_digest` and unpacks to the bound tree.
 
-## Single use
+## Single use, and the execution budget
 
-The EA id is consumed with an exclusive create of `<--evaluation-replay-dir>/<authorization_id>` after verification and BEFORE the command starts. A
-crash afterwards does not unconsume it; a failing command spent it too; a second invocation, in the same or another process, is refused (`already used`)
-and produces no receipt. Tested with 32 concurrent consumers: exactly one wins.
+An Evaluation Authorization pays for `capabilities.limits.max_executions` (1..256) sandbox executions: one per case of the specification. Every
+execution presents its own `--attempt-id`; skrun spends one numbered use slot (`<--evaluation-replay-dir>/<authorization_id>/use-NNN`) and the attempt
+id itself (`attempt-<id>`), both by exclusive create, after verification and BEFORE the command starts. The (max_executions+1)th execution, a repeated
+attempt id, and a second invocation from another process are refused (`already used`) and produce no receipt; a crash or a failing command does not give a
+use back. Tested with 32 concurrent consumers over 5 slots: exactly 5 win.
+
+A case may run with LESS than the authorization grants: `--narrow-timeout-seconds`, `--narrow-max-output-bytes`, `--narrow-max-memory-mb`,
+`--narrow-max-pids`, `--narrow-no-workspace-write`. A value above the grant is refused, never clamped.
 
 ## The forced profile (derived only from the EA)
 
