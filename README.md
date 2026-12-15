@@ -70,23 +70,26 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      -- echo "Hello Agent"
    ```
 
-4. **Execute in Production Isolation Mode with Signed Receipt** (the policy must be a skgate decision envelope: `ALLOW`, signed by the configured skgate key, for `--environment`, with a non-expired `expires_at` of at most 7 days; without `--skgate-key-file` production mode refuses to run):
+4. **Execute in Production Isolation Mode** (needs a skgate *execution authorization* for this run; the admission decision alone is refused):
    ```bash
-   skrun exec \
+   SKRUN_SKGATE_TOKEN=<runner token> skrun exec \
      --production \
-     --skgate-key-file /path/to/skgate-ed25519-public.hex \
+     --skgate-url https://skgate.example \
+     --skgate-key-file /path/to/skgate-ed25519-public.hex-or-keyset.json \
+     --authorization /path/to/authorization.json --run-id build-1234 \
      --environment production \
-     --policy /path/to/signed-skgate-decision.json \
      --artifact-dir examples/demo-artifact \
      --workspace . \
-     --sign-key <HEX_ED25519_PRIVATE_KEY> \
+     --sign-key-file /path/to/receipt-key.hex \
      --receipt /tmp/signed-receipt.json \
      -- ./my-skill-command
    ```
 
-   `--policy` must be a **Decision Contract v1** decision from skgate (see below). With `--skgate-status-url https://skgate.example --skgate-token-file token`
-   the decision is also re-checked for revocation at skgate right before running (fail closed: an unreachable skgate or a decision that is no longer
-   `valid` refuses the run). The older envelope format (Ed25519 over a re-marshalled struct) is gone: skgate never produced it.
+   Before anything runs skrun verifies the authorization offline (signature by a configured skgate key, environment, artifact digest of the
+   directory, run id, commands, expiry of at most one hour) and then **consumes it at skgate** (`--attempt-id` is the idempotency key: repeating the
+   same attempt after a lost response or a restart is accepted, another attempt of a spent authorization is refused). If skgate cannot be reached or
+   its signed answer does not verify, nothing runs. While the command runs, `--recheck-interval` (default 30 s) re-checks the decision and aborts
+   the run on revocation (`receipt.aborted`). `--policy` is not accepted with `--production`.
 
 5. **Verify Cryptographically Signed Receipt**:
    ```bash
@@ -100,24 +103,30 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
 
 ---
 
-## Decision Contract v1 (skgate -> skrun)
+## Admission decision vs execution authorization (skgate -> skrun)
 
-In `--production` mode `--policy` is a signed skgate decision: a DSSE envelope (`payloadType application/vnd.skgate.decision.v1+json`) with an
-Ed25519 signature over the **raw payload bytes** (the PAE of type and payload, no re-marshalling), either the bare envelope or skgate's whole
-`/api/v1/evaluate` response (it is taken from `signed_decision`). `--skgate-key-file` holds skgate's public key in hex (`skgate keygen --pub-out`).
-skrun refuses unless:
+skgate signs two different objects (full field lists in skgate's `docs/DECISION_CONTRACT.md`):
 
-* the signature verifies with that key (no key configured is an error, never "no check") and the payload parses strictly (no unknown or duplicate members);
-* `schema_version` is `skgate.decision/v1`, `decision` is `ALLOW`, `audience` is `skrun`;
-* `environment` equals `--environment` (default `production`);
-* `expires_at` is in the future and at most 7 days away, `issued_at` is not in the future;
-* `artifact_digest` equals `runtime_policy.artifact_digest` **and the digest of the `--artifact-dir` about to run**;
-* `runtime_policy` (skrun's own policy shape) validates.
+* the **admission decision** (`application/vnd.skgate.decision.v1+json`): "this artifact digest may be admitted to this environment". Reusable,
+  long-lived, and **authorizes no execution**. skrun can verify it (`VerifyDecisionV1`) but `exec --production` refuses it with an explanation;
+* the **execution authorization** (`application/vnd.skgate.execution-authorization.v1+json`): "this run, of this admitted artifact, may execute
+  these commands, once, until a short expiry". It carries the runtime policy (`allowed_commands` narrowed to the run's commands).
 
-The full field list is in skgate's `docs/DECISION_CONTRACT.md`. The cross-repo test `internal/policy/skgate_contract_test.go` builds skgate from a
-checkout (`SKGATE_SRC`, default `../skgate`), runs `skgate serve --production` on a loopback port, obtains a real decision and verifies it here;
-it is skipped, with a message, only when no skgate checkout exists. Replay: a decision is bound to one digest and one environment and expires;
-one-time use would need a consumed-id ledger, which skrun does not keep.
+`--skgate-key-file` is a hex Ed25519 public key or a JSON key set with validity windows and revocation, so keys can be rotated
+(`{"keys":[{"key_id","public_key_hex","not_before","not_after","revoked"}]}`). skrun refuses unless: the signature verifies under a key that is
+active now and was active at `issued_at`; the payload parses strictly; `audience` is `skrun`; `environment` equals `--environment`; the run id equals
+`--run-id`; `artifact_digest` equals the digest of `--artifact-dir`; `commands` equal `runtime_policy.allowed_commands` and contain the command being
+run; `expires_at` is in the future and at most one hour after `issued_at`; and skgate's signed consumption proof (bound to authorization, run,
+attempt, artifact, environment and use number) verifies.
+
+Not enforced by skrun, because it cannot know them: the skgate policy digest and the tenant (both are signed and end up in the receipt through the
+authorization id). The security review is in [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md).
+
+The end-to-end test `cmd/skrun/e2e_test.go` builds skgate from a checkout (`SKGATE_SRC`, default `../skgate`; it must be a checkout that implements
+the execution authorization API), runs `skgate serve --production` and the real `skrun exec --production` with a signed security evidence, and covers
+refusal of the admission decision, run binding, single use, retry, restart, skgate down, mid-run revocation and a modified artifact. It is skipped,
+with a message, only when no skgate checkout exists. Its evidence is a fixture until skil ships an evidence CLI (skil issue #130); set
+`SKRUN_E2E_EVIDENCE_CMD` to a command called as `<cmd> <artifact-dir> <out-dir>` that writes `evidence.dsse.json` and `evidence-key.pem` to use the real one.
 
 ---
 

@@ -310,6 +310,14 @@ func TestEndToEndProductionExecution(t *testing.T) {
 		return m
 	}
 
+	// ---- 0. production has no --policy path, and no run without an authorization ----
+	if b, err := exec.Command(skrunBin, "exec", "--production", "--policy", decFile, "--skgate-key-file", pubFile, "--artifact-dir", art, "--", "echo", "hi").CombinedOutput(); err == nil || !strings.Contains(string(b), "--policy is not accepted") {
+		t.Fatalf("--policy with --production: err=%v %s", err, b)
+	}
+	if b, err := exec.Command(skrunBin, "exec", "--production", "--skgate-key-file", pubFile, "--artifact-dir", art, "--", "echo", "hi").CombinedOutput(); err == nil || !strings.Contains(string(b), "requires --authorization") {
+		t.Fatalf("--production without an authorization: err=%v %s", err, b)
+	}
+
 	// ---- 1. the admission decision alone authorizes nothing ----
 	if _, se, err := skrun(decFile, "run-0", "attempt-00000000000000a0", nil, "echo", "hi"); err == nil || !strings.Contains(se, "admission decision") {
 		t.Fatalf("an admission decision was accepted as authorization: err=%v stderr=%s", err, se)

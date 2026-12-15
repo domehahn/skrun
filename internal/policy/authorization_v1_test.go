@@ -185,8 +185,9 @@ func TestKeyRotationAndRevocation(t *testing.T) {
 		t.Fatalf("the retired key must be refused: %v", err)
 	}
 	// the new key's window starts at the cut-over: an authorization issued before it is refused
-	if err := verify(newK, now, func(p map[string]any) { p["issued_at"] = now.Add(-2 * time.Hour).Format(time.RFC3339) }); err == nil {
-		t.Fatal("an authorization issued before the key's not_before was accepted")
+	late, _ := ParseKeySet(keySetJSON(t, keyEntry(newK, now.Add(-30*time.Second).Format(time.RFC3339), "", false)))
+	if _, err := VerifyAuthorizationV1(signAuthz(newK, nil), late, "production", dig, "run-1", now); err == nil || !strings.Contains(err.Error(), "not valid when the authorization was issued") {
+		t.Fatalf("an authorization issued (now-1m) before the key's not_before (now-30s) was accepted: %v", err)
 	}
 	// revocation beats the window
 	rev, _ := ParseKeySet(keySetJSON(t, keyEntry(newK, "", "", true)))
