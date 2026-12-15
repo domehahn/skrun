@@ -3,6 +3,7 @@ package policy
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -156,21 +157,36 @@ func (ks KeySet) verify(env DecisionEnvelopeV1, payloadType string, now time.Tim
 // VerifySigned verifies a skgate envelope of the given payload type against the key set and decodes its payload strictly into out.
 // doc is the bare envelope or a response carrying it under the member named field.
 func (ks KeySet) VerifySigned(doc []byte, field, payloadType string, now time.Time, out any) (TrustedKey, error) {
+	key, _, err := ks.VerifySignedRaw(doc, field, payloadType, now, out)
+	return key, err
+}
+
+// VerifySignedRaw is VerifySigned that also returns the exact signed payload bytes (for digests that must be reproducible by the signer's side).
+func (ks KeySet) VerifySignedRaw(doc []byte, field, payloadType string, now time.Time, out any) (TrustedKey, []byte, error) {
 	env, err := extractEnvelopeField(doc, field)
 	if err != nil {
-		return TrustedKey{}, err
+		return TrustedKey{}, nil, err
 	}
 	raw, key, err := ks.verify(env, payloadType, now)
 	if err != nil {
-		return TrustedKey{}, err
+		return TrustedKey{}, nil, err
 	}
 	if err := rejectDuplicateMembers(raw); err != nil {
-		return TrustedKey{}, err
+		return TrustedKey{}, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
-		return TrustedKey{}, fmt.Errorf("payload: %w", err)
+		return TrustedKey{}, nil, fmt.Errorf("payload: %w", err)
 	}
-	return key, nil
+	return key, raw, nil
+}
+
+// ActiveAt reports whether the key is not revoked and inside its validity window at t.
+func (k TrustedKey) ActiveAt(t time.Time) bool { return k.activeAt(t) }
+
+// DigestOf is sha256:<hex> of b.
+func DigestOf(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }

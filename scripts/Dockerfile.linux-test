@@ -1,0 +1,3 @@
+# Linux test image for skrun: bubblewrap (the production sandbox), util-linux (prlimit enforces resource_limits), python3 (memory test) and Go.
+FROM golang:latest
+RUN apt-get update -qq && apt-get install -y -qq bubblewrap python3 util-linux procps >/dev/null 2>&1 && bwrap --version && prlimit --version | head -1
