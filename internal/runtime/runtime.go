@@ -31,7 +31,21 @@ type Request struct {
 	Production             bool
 	CaptureOutput          bool
 	SignKey                ed25519.PrivateKey
+	// Context, when set, bounds the run from outside (skrun cancels it when skgate revokes the decision mid-run). The policy timeout applies on top.
+	Context context.Context
+	// Pin is the executable the signed execution authorization pins for the command (production). The command must resolve to exactly that path
+	// (and digest) when the runtime starts it; otherwise the run is refused. AllowUnpinned is the explicit operator override for a command without a pin.
+	// TempDir is the per-run private temporary directory (created 0700 by Execute, removed after the run). It is the only place besides the
+	// workspace (when the policy allows writing) a sandboxed process may write; TMPDIR points at it.
+	TempDir       string
+	Pin           *policy.ExecutablePin
+	AllowUnpinned bool
+	// Binding is copied into the receipt: which skgate decision, execution authorization, run and attempt this execution was authorized by.
+	Binding Binding
 }
+
+// Binding ties an execution to the skgate objects that authorized it.
+type Binding struct{ DecisionID, AuthorizationID, RunID, AttemptID string }
 type Backend interface {
 	Name() string
 	Secure() bool
@@ -63,7 +77,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	started := time.Now().UTC()
-	rc = receipt.Receipt{SchemaVersion: receipt.SchemaVersion, ExecutionID: newID(), ArtifactDigest: req.Policy.ArtifactDigest, PolicyDigest: req.Policy.Digest(), StartedAt: started, Result: "FAILED", ExitCode: -1, DeniedActions: []receipt.DeniedAction{}}
+	rc = receipt.Receipt{SchemaVersion: receipt.SchemaVersion, ExecutionID: newID(), DecisionID: req.Binding.DecisionID, AuthorizationID: req.Binding.AuthorizationID, RunID: req.Binding.RunID, AttemptID: req.Binding.AttemptID, ArtifactDigest: req.Policy.ArtifactDigest, PolicyDigest: req.Policy.Digest(), StartedAt: started, Result: "FAILED", ExitCode: -1, DeniedActions: []receipt.DeniedAction{}}
 
 	defer func() {
 		if len(req.SignKey) > 0 {
@@ -116,13 +130,41 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		}
 	}
 
-	absCmd, err := exec.LookPath(req.Command)
+	var absCmd string
+	switch {
+	case req.Pin != nil:
+		// Re-checked here, right before the start: PATH or the binary may have changed since skrun exec resolved it. The pinned path is what runs.
+		if absCmd, err = req.Pin.Check(req.Command); err != nil {
+			rc.Error = err.Error()
+			rc.FinishedAt = time.Now().UTC()
+			return rc, fmt.Errorf("executable pin: %w", err)
+		}
+	case req.Production && !req.AllowUnpinned:
+		err = errors.New("production run without an executable pin from the execution authorization")
+		rc.Error = err.Error()
+		rc.FinishedAt = time.Now().UTC()
+		return rc, err
+	default:
+		if absCmd, err = exec.LookPath(req.Command); err != nil {
+			rc.Error = err.Error()
+			rc.FinishedAt = time.Now().UTC()
+			return rc, err
+		}
+	}
+	req.Command = absCmd
+	privTmp, err := os.MkdirTemp("", "skrun-run-*")
 	if err != nil {
+		rc.Error = err.Error()
+		rc.FinishedAt = time.Now().UTC()
+		return rc, fmt.Errorf("per-run temp dir: %w", err)
+	}
+	defer os.RemoveAll(privTmp)
+	if privTmp, err = filepath.EvalSymlinks(privTmp); err != nil { // the sandbox matches resolved paths (/var -> /private/var)
 		rc.Error = err.Error()
 		rc.FinishedAt = time.Now().UTC()
 		return rc, err
 	}
-	req.Command = absCmd
+	req.TempDir = privTmp
 	backend, err := selectBackend(req.Production)
 	if err != nil {
 		rc.Error = err.Error()
@@ -136,7 +178,11 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		IsolationBackend: backend.Name(),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Policy.TimeoutSeconds)*time.Second)
+	parent := req.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(req.Policy.TimeoutSeconds)*time.Second)
 	defer cancel()
 	out := &limitedBuffer{max: req.Policy.MaxOutputBytes}
 	errOut := &limitedBuffer{max: req.Policy.MaxOutputBytes}
@@ -162,7 +208,10 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	}
 
 	rc.OutputTruncated = out.truncated || errOut.truncated
-	rc.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+	rc.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil
+	if cause := context.Cause(parent); cause != nil && !errors.Is(cause, context.Canceled) {
+		rc.Aborted = cause.Error()
+	}
 	rc.FinishedAt = time.Now().UTC()
 	if err == nil {
 		rc.Result = "SUCCESS"
@@ -202,7 +251,7 @@ func (processBackend) Run(ctx context.Context, req Request, stdout, stderr io.Wr
 	cmd.Dir = req.Workspace
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.Env = filteredEnv(req.Policy)
+	cmd.Env = filteredEnvTmp(req.Policy, req.TempDir)
 	return cmd.Run()
 }
 
@@ -212,6 +261,15 @@ func filteredEnv(p policy.Policy) []string {
 		if v, ok := os.LookupEnv("SKRUN_SECRET_" + name); ok {
 			env = append(env, name+"="+v)
 		}
+	}
+	return env
+}
+
+// filteredEnvTmp is filteredEnv plus TMPDIR pointing at the per-run private temp directory.
+func filteredEnvTmp(p policy.Policy, tmp string) []string {
+	env := filteredEnv(p)
+	if tmp != "" {
+		env = append(env, "TMPDIR="+tmp)
 	}
 	return env
 }

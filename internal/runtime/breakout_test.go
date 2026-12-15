@@ -165,11 +165,17 @@ func TestBreakout_OutputDigestSecurity(t *testing.T) {
 		Command:       "echo",
 		Args:          []string{"secret_token_data"},
 		Production:    true,
+		AllowUnpinned: true,
 		CaptureOutput: false,
 	})
 
 	if err != nil {
-		t.Skip("skipping production backend test on unsupported platform:", err)
+		// A backend that exists but cannot run a command is a defect, not an unsupported platform (on macOS the seatbelt profile once aborted every
+		// process with exit 134 and this test silently skipped). Only a missing backend may skip.
+		if _, berr := selectBackend(true); berr != nil {
+			t.Skip("no production isolation backend on this host:", berr)
+		}
+		t.Fatalf("the production backend is available but cannot run `echo`: %v", err)
 	}
 
 	if rc.StdoutDigest == "" {

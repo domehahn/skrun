@@ -11,13 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
-	"time"
 
 	"github.com/domehahn/skrun/internal/artifact"
 	"github.com/domehahn/skrun/internal/policy"
 	"github.com/domehahn/skrun/internal/receipt"
-	run "github.com/domehahn/skrun/internal/runtime"
 )
 
 var Version = "dev"
@@ -118,111 +115,6 @@ func receiptCmd(args []string) error {
 		return fmt.Errorf("receipt verification failed: %w", err)
 	}
 	fmt.Printf("receipt signature valid: execution_id=%s\n", rc.ExecutionID)
-	return nil
-}
-func execCmd(args []string) error {
-	split := -1
-	for i, a := range args {
-		if a == "--" {
-			split = i
-			break
-		}
-	}
-	if split < 0 || split == len(args)-1 {
-		return errors.New("usage: skrun exec [flags] -- <command> [args...]")
-	}
-	flagArgs, cmdArgs := args[:split], args[split+1:]
-	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
-	pp := fs.String("policy", "", "runtime policy or skgate decision JSON")
-	art := fs.String("artifact-dir", "", "artifact directory")
-	workspace := fs.String("workspace", ".", "workspace directory")
-	receiptPath := fs.String("receipt", "runtime-receipt.json", "receipt output")
-	signKeyFile := fs.String("sign-key-file", "", "path to file containing hex-encoded Ed25519 private key")
-	skgateKeyFile := fs.String("skgate-key-file", "", "path to file containing hex-encoded skgate Ed25519 public key")
-	captureOutput := fs.Bool("capture-output", false, "capture raw stdout/stderr in receipt (defaults to false in production)")
-	prod := fs.Bool("production", false, "require production-grade isolation")
-	environment := fs.String("environment", "production", "environment this runtime serves; a decision for another environment is refused (production mode)")
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-	if *pp == "" || *art == "" {
-		return errors.New("--policy and --artifact-dir are required")
-	}
-
-	var skgatePubKey ed25519.PublicKey
-	if *skgateKeyFile != "" {
-		b, err := os.ReadFile(*skgateKeyFile)
-		if err != nil {
-			return fmt.Errorf("failed to read --skgate-key-file: %w", err)
-		}
-		pubBytes, err := hex.DecodeString(strings.TrimSpace(string(b)))
-		if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-			return errors.New("invalid --skgate-key-file: must be hex-encoded Ed25519 public key (32 bytes)")
-		}
-		skgatePubKey = ed25519.PublicKey(pubBytes)
-	}
-
-	var pol policy.Policy
-	var err error
-	if *prod {
-		pol, err = policy.LoadProductionPolicy(*pp, skgatePubKey, *environment, time.Now())
-		if err != nil {
-			return fmt.Errorf("production mode policy validation failed: %w", err)
-		}
-	} else {
-		pol, err = policy.Load(*pp)
-		if err != nil {
-			return err
-		}
-	}
-
-	got, err := artifact.DigestDirectory(*art)
-	if err != nil {
-		return fmt.Errorf("artifact integrity: %w", err)
-	}
-	if got != pol.ArtifactDigest {
-		return fmt.Errorf("artifact digest mismatch: policy=%s actual=%s", pol.ArtifactDigest, got)
-	}
-
-	var privKey ed25519.PrivateKey
-	keyHex := ""
-	if *signKeyFile != "" {
-		b, err := os.ReadFile(*signKeyFile)
-		if err != nil {
-			return fmt.Errorf("failed to read --sign-key-file: %w", err)
-		}
-		keyHex = strings.TrimSpace(string(b))
-	} else if envKey := os.Getenv("SKRUN_SIGNING_KEY"); envKey != "" {
-		keyHex = strings.TrimSpace(envKey)
-	}
-
-	if keyHex != "" {
-		keyBytes, err := hex.DecodeString(keyHex)
-		if err != nil || len(keyBytes) != ed25519.PrivateKeySize {
-			return errors.New("invalid signing key: must be hex-encoded Ed25519 private key (64 bytes)")
-		}
-		privKey = ed25519.PrivateKey(keyBytes)
-	}
-
-	rc, runErr := run.Execute(run.Request{
-		Policy:        pol,
-		ArtifactDir:   *art,
-		Workspace:     *workspace,
-		Command:       cmdArgs[0],
-		Args:          cmdArgs[1:],
-		Production:    *prod,
-		CaptureOutput: *captureOutput,
-		SignKey:       privKey,
-	})
-	b, _ := json.MarshalIndent(rc, "", "  ")
-	b = append(b, '\n')
-	if err := os.WriteFile(*receiptPath, b, 0o600); err != nil {
-		return err
-	}
-	fmt.Printf("receipt: %s\n", *receiptPath)
-	if runErr != nil {
-		return runErr
-	}
 	return nil
 }
 func doctorCmd(args []string) error {
