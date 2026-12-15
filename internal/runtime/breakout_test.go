@@ -165,6 +165,7 @@ func TestBreakout_OutputDigestSecurity(t *testing.T) {
 		Command:       "echo",
 		Args:          []string{"secret_token_data"},
 		Production:    true,
+		AllowUnpinned: true,
 		CaptureOutput: false,
 	})
 

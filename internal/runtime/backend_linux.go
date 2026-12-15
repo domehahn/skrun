@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 type bubblewrapBackend struct{ path string }
@@ -37,6 +38,11 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 			args = append(args, "--ro-bind", p, p)
 		}
 	}
+	// A pinned executable outside the system trees (for example /opt/tool/bin/x) is mounted read-only as that single file: the same "exec only the
+	// resolved command" rule the darwin profile has. Nothing else outside the trees is visible.
+	if !underAny(req.Command, []string{"/usr", "/bin", "/lib", "/lib64"}) {
+		args = append(args, "--ro-bind", req.Command, req.Command)
+	}
 	args = append(args, "--ro-bind", artifact, "/artifact")
 	if req.Policy.AllowWorkspaceWrite {
 		args = append(args, "--bind", workspace, "/workspace")
@@ -58,7 +64,7 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 			args = append(args, "--rlimit-nofile", fmt.Sprintf("%d", limits.MaxFDs))
 		}
 	}
-	args = append(args, "--chdir", "/workspace", "--clearenv", "--setenv", "PATH", os.Getenv("PATH"), "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8")
+	args = append(args, "--chdir", "/workspace", "--clearenv", "--setenv", "PATH", os.Getenv("PATH"), "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8")
 	for _, name := range req.Policy.AllowedSecrets {
 		if v, ok := os.LookupEnv("SKRUN_SECRET_" + name); ok {
 			args = append(args, "--setenv", name, v)
@@ -75,4 +81,14 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	cmd.Stderr = stderr
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 	return cmd.Run()
+}
+
+// underAny reports whether p is inside one of the trees.
+func underAny(p string, trees []string) bool {
+	for _, t := range trees {
+		if p == t || strings.HasPrefix(p, t+"/") {
+			return true
+		}
+	}
+	return false
 }

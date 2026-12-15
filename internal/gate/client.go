@@ -138,7 +138,7 @@ func (c *Client) Consume(ctx context.Context, a policy.AuthorizationPayloadV1, a
 		return Consumption{}, err
 	}
 	u := base.JoinPath("api", "v1", "execution-authorizations", a.AuthorizationID, "consume")
-	body := map[string]string{"run_id": a.RunID, "attempt_id": attemptID, "artifact_digest": a.ArtifactDigest, "environment": a.Environment}
+	body := map[string]string{"run_id": a.RunID, "attempt_id": attemptID, "artifact_digest": a.AdmissionDigest(), "environment": a.Environment}
 	tries, wait := c.Retries, c.Backoff
 	if tries <= 0 {
 		tries = 3
@@ -203,7 +203,7 @@ func (c *Client) verifyConsumption(doc []byte, a policy.AuthorizationPayloadV1, 
 	case p.SchemaVersion != policy.ConsumptionSchemaV1 || (p.KeyID != "" && p.KeyID != key.KeyID):
 		return Consumption{}, errors.New("consumption proof has the wrong schema or key")
 	case p.AuthorizationID != a.AuthorizationID || p.DecisionID != a.DecisionID || p.RunID != a.RunID || p.AttemptID != attemptID ||
-		p.ArtifactDigest != a.ArtifactDigest || p.Environment != a.Environment:
+		p.ArtifactDigest != a.AdmissionDigest() || p.Environment != a.Environment:
 		return Consumption{}, errors.New("consumption proof is about another authorization, run, attempt or artifact")
 	case p.UseNumber < 1 || p.UseNumber > a.MaxUses || p.MaxUses != a.MaxUses:
 		return Consumption{}, errors.New("consumption proof has an impossible use number")

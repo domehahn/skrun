@@ -28,23 +28,28 @@ var errAdmissionOnly = errors.New("this is an admission decision, which admits a
 
 // AuthorizationPayloadV1 is the signed content of an execution authorization.
 type AuthorizationPayloadV1 struct {
-	SchemaVersion   string   `json:"schema_version"`
-	AuthorizationID string   `json:"authorization_id"`
-	DecisionID      string   `json:"decision_id"`
-	Audience        string   `json:"audience"`
-	Environment     string   `json:"environment"`
-	Tenant          string   `json:"tenant,omitempty"`
-	ArtifactDigest  string   `json:"artifact_digest"`
-	PolicyDigest    string   `json:"policy_digest"`
-	RunID           string   `json:"run_id"`
-	TaskID          string   `json:"task_id,omitempty"`
-	Commands        []string `json:"commands"`
-	MaxUses         int      `json:"max_uses"`
-	IssuedAt        string   `json:"issued_at"`
-	ExpiresAt       string   `json:"expires_at"`
-	IssuedBy        string   `json:"issued_by"`
-	KeyID           string   `json:"key_id"`
-	Policy          Policy   `json:"runtime_policy"`
+	SchemaVersion   string `json:"schema_version"`
+	AuthorizationID string `json:"authorization_id"`
+	DecisionID      string `json:"decision_id"`
+	Audience        string `json:"audience"`
+	Environment     string `json:"environment"`
+	Tenant          string `json:"tenant,omitempty"`
+	// ArtifactDigest is the digest of the directory skrun runs (with skil evidence: the tree digest). PackageDigest, when present, is the digest of
+	// the package archive skgate admitted; skgate keys consumption, revocation and status by it (AdmissionDigest).
+	ArtifactDigest string   `json:"artifact_digest"`
+	PackageDigest  string   `json:"package_digest,omitempty"`
+	PolicyDigest   string   `json:"policy_digest"`
+	RunID          string   `json:"run_id"`
+	TaskID         string   `json:"task_id,omitempty"`
+	Commands       []string `json:"commands"`
+	MaxUses        int      `json:"max_uses"`
+	IssuedAt       string   `json:"issued_at"`
+	ExpiresAt      string   `json:"expires_at"`
+	IssuedBy       string   `json:"issued_by"`
+	KeyID          string   `json:"key_id"`
+	Policy         Policy   `json:"runtime_policy"`
+	// Executables pins each authorized command to the binary skrun must execute (resolved path, optional sha256).
+	Executables []ExecutablePin `json:"executables,omitempty"`
 }
 
 // Expiry returns the parsed expires_at.
@@ -124,6 +129,19 @@ func VerifyAuthorizationV1(data []byte, ks KeySet, expectedEnvironment, artifact
 	}
 	if err := p.Policy.Validate(); err != nil {
 		return zero, fmt.Errorf("authorization runtime_policy: %w", err)
+	}
+	if p.PackageDigest != "" && !pinSHA.MatchString(p.PackageDigest) {
+		return zero, errors.New("authorization package_digest is malformed")
+	}
+	seen := map[string]bool{}
+	for _, pin := range p.Executables {
+		if err := pin.validate(p.Commands); err != nil {
+			return zero, fmt.Errorf("execution authorization: %w", err)
+		}
+		if seen[pin.Command] {
+			return zero, fmt.Errorf("execution authorization pins command %q twice", pin.Command)
+		}
+		seen[pin.Command] = true
 	}
 	return p, nil
 }

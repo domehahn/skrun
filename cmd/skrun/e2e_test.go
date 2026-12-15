@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -31,12 +32,10 @@ import (
 // The skgate checkout is $SKGATE_SRC (a checkout of the branch that implements the execution authorization API), else ../skgate next to this
 // repository. It is skipped, with an explicit message, only when that checkout does not exist.
 //
-// Evidence: skil does not yet ship a CLI that emits SecurityEvidenceV1 (skil issue #130). Until it does, the test writes the evidence itself, byte
-// for byte as skil's library does (internal/evidence/v1.go). To use the real thing set SKRUN_E2E_EVIDENCE_CMD to a command that is called as
-//
-//	<cmd> <artifact-dir> <out-dir>
-//
-// and writes <out-dir>/evidence.dsse.json (the signed DSSE envelope) and <out-dir>/evidence-key.pem (the public key); nothing else changes.
+// Evidence: this test writes a fixture evidence (byte for byte as skil's library does). The REAL chain, `skil evidence emit` evidence through real
+// skgate to a real `skrun exec --production --package`, is TestEndToEndRealSkilEvidence (e2e_skil_test.go, needs $SKIL_SRC). The older
+// SKRUN_E2E_EVIDENCE_CMD hook (<cmd> <artifact-dir> <out-dir>) still works here, but its evidence is about a directory digest, not about a skil
+// package, so it cannot carry skil's tree-digest mapping; use the real-evidence test instead.
 
 func skgateSrc(t *testing.T) string {
 	t.Helper()
@@ -57,6 +56,24 @@ func build(t *testing.T, dir, out, pkg string) {
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build %s in %s: %v\n%s", pkg, dir, err, b)
 	}
+}
+
+// pinOf is the policy pin for a command on this host: the resolved path and the sha256 of the binary.
+func pinOf(t *testing.T, command string) map[string]string {
+	t.Helper()
+	p, err := exec.LookPath(command)
+	if err != nil {
+		t.Skipf("no %s on PATH", command)
+	}
+	if p, err = filepath.EvalSymlinks(p); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	return map[string]string{"path": p, "sha256": "sha256:" + hex.EncodeToString(sum[:])}
 }
 
 func freeAddr(t *testing.T) string {
@@ -197,7 +214,9 @@ func TestEndToEndProductionExecution(t *testing.T) {
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
 		"risk":         map[string]any{"maximum": "medium"},
-		"runtime":      map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096},
+		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
+			// NEW-2: the authorization pins the binaries (resolved path + sha256); skrun refuses anything PATH resolves to that differs
+			"executables": map[string]any{"echo": pinOf(t, "echo"), "sleep": pinOf(t, "sleep")}},
 	}
 	polFile := filepath.Join(tmp, "policy.json")
 	pb, _ := json.Marshal(pol)
@@ -281,6 +300,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	sandbox := derr == nil
 	t.Logf("skrun doctor --production on %s/%s: sandbox available=%v: %s", runtime.GOOS, runtime.GOARCH, sandbox, strings.TrimSpace(string(docOut)))
 
+	var extraEnv []string
 	skrun := func(authz, run, attempt string, extra []string, cmd ...string) (string, string, error) {
 		receipt := filepath.Join(tmp, "receipt-"+run+"-"+attempt+".json")
 		args := []string{"exec", "--production", "--skgate-key-file", pubFile, "--authorization", authz, "--run-id", run, "--skgate-url", gate.base,
@@ -292,7 +312,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 		args = append(args, "--")
 		args = append(args, cmd...)
 		c := exec.Command(skrunBin, args...)
-		c.Env = append(os.Environ(), "SKRUN_SKGATE_TOKEN="+runnerTok)
+		c.Env = append(append(os.Environ(), "SKRUN_SKGATE_TOKEN="+runnerTok), extraEnv...)
 		var out, errb bytes.Buffer
 		c.Stdout, c.Stderr = &out, &errb
 		err := c.Run()
@@ -368,6 +388,25 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	if sandbox {
 		if so, se, err := skrun(a1, "run-1", "attempt-00000000000000c1", nil, "echo", "hello"); err != nil || !strings.Contains(so, "replay=true") {
 			t.Fatalf("retry of the same attempt: err=%v %s %s", err, so, se)
+		}
+	}
+
+	// ---- 2b. NEW-2: the executable is pinned in the signed authorization; another PATH hit is refused BEFORE the authorization is consumed ----
+	a2b := issue("run-2b", "echo")
+	evilBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(evilBin, "echo"), []byte("#!/bin/sh\necho pwned\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extraEnv = []string{"PATH=" + evilBin + string(os.PathListSeparator) + os.Getenv("PATH")}
+	so2, se2, err2 := skrun(a2b, "run-2b", "attempt-00000000000000b2", nil, "echo", "hi")
+	extraEnv = nil
+	if err2 == nil || !strings.Contains(se2, "pins") || strings.Contains(so2, "pwned") || receiptOf("run-2b", "attempt-00000000000000b2") != nil {
+		t.Fatalf("a PATH-poisoned executable was not refused: err=%v stdout=%s stderr=%s", err2, so2, se2)
+	}
+	if sandbox {
+		// the refusal did not burn the authorization: the real binary still runs on it
+		if so, se, err := skrun(a2b, "run-2b", "attempt-00000000000000b3", nil, "echo", "hi"); err != nil || receiptOf("run-2b", "attempt-00000000000000b3")["result"] != "SUCCESS" {
+			t.Fatalf("authorization burnt by the refused attempt: %v %s %s", err, so, se)
 		}
 	}
 

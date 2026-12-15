@@ -47,6 +47,8 @@ func execCmd(args []string) error {
 	gateURL := fs.String("skgate-url", "", "production: skgate base URL; the authorization is consumed there before anything runs (https, or http to loopback)")
 	tokenFile := fs.String("skgate-token-file", "", "file with the skgate runner bearer token (default: env SKRUN_SKGATE_TOKEN)")
 	recheck := fs.Duration("recheck-interval", 30*time.Second, "production: re-check the decision at skgate this often while the run is in flight and abort it when it is revoked or cannot be confirmed (0 disables; the policy timeout still bounds the run)")
+	pkgFile := fs.String("package", "", "production: the package archive (.tgz/.zip) the artifact directory was unpacked from; skrun verifies that unpacking it reproduces the directory digest the authorization binds (and its package_digest)")
+	allowUnpinned := fs.Bool("allow-unpinned-executables", false, "production: run a command although the authorization pins no executable for it (the binary is then whatever PATH resolves to; refused by default)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
 	environment := fs.String("environment", "production", "environment this runtime serves; an authorization for another environment is refused (production mode)")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -64,6 +66,7 @@ func execCmd(args []string) error {
 
 	var (
 		pol     policy.Policy
+		execPin *policy.ExecutablePin
 		authz   policy.AuthorizationPayloadV1
 		client  *gate.Client
 		attempt string
@@ -99,6 +102,22 @@ func execCmd(args []string) error {
 		// A command the policy denies must not burn the authorization.
 		if !pol.AllowsCommand(filepath.Base(cmdArgs[0])) {
 			return fmt.Errorf("command %q is not among the authorized commands %v", filepath.Base(cmdArgs[0]), pol.AllowedCommands)
+		}
+		// The executable the authorization pins must be what PATH resolves to now; checked BEFORE the authorization is consumed.
+		if pin, ok := authz.PinFor(cmdArgs[0]); ok {
+			if _, err := pin.Check(cmdArgs[0]); err != nil {
+				return fmt.Errorf("executable pin: %w", err)
+			}
+			execPin = &pin
+		} else if !*allowUnpinned {
+			return fmt.Errorf("the authorization pins no executable for %q: refusing to run whatever PATH resolves to (policy runtime.executables in skgate; --allow-unpinned-executables overrides)", filepath.Base(cmdArgs[0]))
+		}
+		if *pkgFile != "" {
+			if err := verifyPackageArchive(*pkgFile, authz); err != nil {
+				return err
+			}
+		} else if authz.PackageDigest != "" {
+			fmt.Println("note: no --package given; the archive-to-directory mapping of this authorization is not re-verified by skrun")
 		}
 		if *attemptID != "" {
 			attempt = *attemptID
@@ -161,7 +180,7 @@ func execCmd(args []string) error {
 			gate.Monitor(ctx, *recheck, 3, func(c context.Context) (gate.StatusResult, error) {
 				rc, cc := context.WithTimeout(c, 10*time.Second)
 				defer cc()
-				return client.Status(rc, authz.DecisionID, authz.ArtifactDigest, authz.Environment)
+				return client.Status(rc, authz.DecisionID, authz.AdmissionDigest(), authz.Environment)
 			}, cancel)
 		}()
 	} else {
@@ -180,6 +199,7 @@ func execCmd(args []string) error {
 		Context:       ctx,
 	}
 	if *prod {
+		req.Pin, req.AllowUnpinned = execPin, *allowUnpinned
 		req.Binding = run.Binding{DecisionID: authz.DecisionID, AuthorizationID: authz.AuthorizationID, RunID: authz.RunID, AttemptID: attempt}
 	}
 	rc, runErr := run.Execute(req)
@@ -202,4 +222,26 @@ func execCmd(args []string) error {
 		cc()
 	}
 	return runErr
+}
+
+// verifyPackageArchive checks, before anything is consumed, that the archive is the package the authorization was issued for (sha256 equals
+// package_digest when one is named) and that unpacking it yields exactly the directory digest the authorization binds (artifact_digest).
+func verifyPackageArchive(archive string, authz policy.AuthorizationPayloadV1) error {
+	if authz.PackageDigest != "" {
+		pd, err := artifact.FileSHA256(archive)
+		if err != nil {
+			return fmt.Errorf("--package: %w", err)
+		}
+		if pd != authz.PackageDigest {
+			return fmt.Errorf("--package has digest %s but the authorization is for package %s", pd, authz.PackageDigest)
+		}
+	}
+	td, err := artifact.DigestArchive(archive)
+	if err != nil {
+		return fmt.Errorf("--package: %w", err)
+	}
+	if td != authz.ArtifactDigest {
+		return fmt.Errorf("unpacking --package yields tree digest %s, not the %s the authorization binds", td, authz.ArtifactDigest)
+	}
+	return nil
 }

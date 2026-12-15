@@ -91,6 +91,13 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
    its signed answer does not verify, nothing runs. While the command runs, `--recheck-interval` (default 30 s) re-checks the decision and aborts
    the run on revocation (`receipt.aborted`). `--policy` is not accepted with `--production`.
 
+   * `--package skill.tgz` (optional, recommended for skil-evidenced packages): the authorization binds the digest of the unpacked directory
+     (`artifact_digest`, the signed `subject.tree_digest` of skil's evidence) and names the archive (`package_digest`). With `--package` skrun checks
+     the archive's sha256 against `package_digest` and that unpacking it (in memory, regular files only, no links or escaping paths, packaging root
+     removed as skil does) yields exactly the bound directory digest, before anything is consumed.
+   * The authorization pins the executable per command (`executables`: resolved path, sha256). skrun refuses, before consuming, when `PATH` resolves
+     the command to another file or the binary changed; a command without a pin is refused unless `--allow-unpinned-executables`.
+
 5. **Verify Cryptographically Signed Receipt**:
    ```bash
    skrun receipt verify --receipt /tmp/signed-receipt.json --key <HEX_ED25519_PUBLIC_KEY>

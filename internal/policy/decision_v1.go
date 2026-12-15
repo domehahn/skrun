@@ -40,6 +40,8 @@ type DecisionPayloadV1 struct {
 	Environment    string `json:"environment"`
 	Audience       string `json:"audience"`
 	ArtifactDigest string `json:"artifact_digest"`
+	// PackageDigest is the archive digest when ArtifactDigest is the tree digest of its unpacked contents (skil subject.tree_digest).
+	PackageDigest  string `json:"package_digest,omitempty"`
 	PolicyName     string `json:"policy_name"`
 	PolicyDigest   string `json:"policy_digest"`
 	EvidenceDigest string `json:"evidence_digest,omitempty"`
