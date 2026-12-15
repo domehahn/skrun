@@ -28,14 +28,20 @@ M = [
     ('evaluation: stub-only accepted without a stub endpoint', 'internal/evaluation/evaluation.go', 'case "stub-only":\n\t\treturn errors.New(', 'case "stub-only":\n\t\treturn nil // errors.New('),
     ('evaluation: secrets accepted', 'internal/evaluation/evaluation.go', 'if len(c.Secrets) != 0 {', 'if false {'),
     ('evaluation: production data / host credentials / docker socket accepted', 'internal/evaluation/evaluation.go', 'if c.ProductionData || c.HostCredentials || c.DockerSocket {', 'if false {'),
-    ('evaluation: limits unchecked', 'internal/evaluation/evaluation.go', 'if l.TimeoutSeconds < 1 ||', 'if false && l.TimeoutSeconds < 1 ||'),
+    ('evaluation: timeout lower bound unchecked', 'internal/evaluation/evaluation.go', 'if l.TimeoutSeconds < 1 ||', 'if false ||'),
+    ('evaluation: memory lower bound unchecked', 'internal/evaluation/evaluation.go', 'l.MaxMemoryMB < 1 ||', 'false ||'),
+    ('evaluation: pids lower bound unchecked', 'internal/evaluation/evaluation.go', 'l.MaxPIDs < 1 ||', 'false ||'),
+    ('evaluation: output lower bound unchecked', 'internal/evaluation/evaluation.go', 'l.MaxOutputBytes < 1 ||', 'false ||'),
+    ('evaluation: cpu lower bound unchecked', 'internal/evaluation/evaluation.go', 'l.MaxCPUSeconds < 1 ||', 'false ||'),
+    ('evaluation: execution budget lower bound unchecked', 'internal/evaluation/evaluation.go', 'l.MaxExecutions < 1 ||', 'false ||'),
     ('evaluation: purpose unchecked', 'internal/evaluation/evaluation.go', 'if p.Purpose != "evaluation" {', 'if false {'),
     ('evaluation: payload key_id unchecked', 'internal/evaluation/evaluation.go', 'if p.KeyID != key.KeyID {', 'if false {'),
     ('evaluation: rotated-out key accepted', 'internal/evaluation/evaluation.go', 'case !key.ActiveAt(iat):', 'case false:'),
     ('evaluation: no trusted key still verifies', 'internal/evaluation/evaluation.go', 'if e.Keys.Empty() {', 'if false {'),
-    ('evaluation: replay allowed (no exclusive create)', 'internal/evaluation/evaluation.go', 'os.O_CREATE|os.O_EXCL|os.O_WRONLY', 'os.O_CREATE|os.O_WRONLY'),
+    ('evaluation: a use slot can be spent twice (no exclusive create)', 'internal/evaluation/evaluation.go', 'fmt.Sprintf("use-%03d", i)), os.O_CREATE|os.O_EXCL|os.O_WRONLY', 'fmt.Sprintf("use-%03d", i)), os.O_CREATE|os.O_WRONLY'),
+    ('evaluation: an attempt id can run twice (no exclusive create)', 'internal/evaluation/evaluation.go', '"attempt-"+attempt), os.O_CREATE|os.O_EXCL|os.O_WRONLY', '"attempt-"+attempt), os.O_CREATE|os.O_WRONLY'),
     ('evaluation: profile allows the network', 'internal/evaluation/evaluation.go', 'AllowNetwork:        false,', 'AllowNetwork:        true,'),
-    ('evaluation: profile always allows workspace writes', 'internal/evaluation/evaluation.go', 'AllowWorkspaceWrite: c.WorkspaceWrite,', 'AllowWorkspaceWrite: true,'),
+    ('evaluation: profile always allows workspace writes', 'internal/evaluation/evaluation.go', 'AllowWorkspaceWrite: c.WorkspaceWrite && !n.NoWorkspaceWrite,', 'AllowWorkspaceWrite: true,'),
     ('evaluation: profile passes secrets', 'internal/evaluation/evaluation.go', 'AllowedSecrets:      []string{},', 'AllowedSecrets:      []string{"HOME"},'),
     ('exec --evaluation: replay refusal dropped', 'cmd/skrun/evaluation.go', 'return fmt.Errorf("evaluation authorization not consumed, refusing to run: %w", err)', 'fmt.Println(err)'),
     ('exec --evaluation: combinable with --production', 'cmd/skrun/evaluation.go', 'if len(a.conflicting) > 0 {', 'if false {'),
@@ -60,6 +66,10 @@ def run():
 
 
 def main():
+    # a killed run (timeout, coordinator) must still restore the mutated file: turn SIGTERM/SIGHUP into an exception so the finally blocks run
+    import signal
+    for sg in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sg, lambda *a: sys.exit(143))
     killed = survived = 0
     for name, f, old, new in M:
         edits = f if isinstance(f, list) else [(f, old, new)]
