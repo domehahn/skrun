@@ -208,9 +208,8 @@ func TestEndToEndProductionExecution(t *testing.T) {
 
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "e2e", "environments": []string{"production"},
-		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true},
-		"signatures": map[string]any{"required": false, "trusted_identities": []string{},
-			"trusted_keys": []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}}},
+		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true},
+		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
 		"risk":         map[string]any{"maximum": "medium"},
@@ -222,6 +221,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	pb, _ := json.Marshal(pol)
 	_ = os.WriteFile(polFile, pb, 0o600)
 
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}}, nil)
 	// the policy validator is the migration gate: it accepts this policy
 	if b, err := exec.Command(skgateBin, "policy", "validate", "--policy", polFile).CombinedOutput(); err != nil {
 		t.Fatalf("skgate policy validate: %v\n%s", err, b)
@@ -235,7 +235,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	const adminTok, runnerTok, authzTok = "admin-token-0123456789-abcdef", "runner-token-0123456789-abcdef", "authorizer-token-0123456789-abcdef"
 	addr := freeAddr(t)
 	gate := &skgateProc{t: t, bin: skgateBin, base: "http://" + addr,
-		args: []string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")},
+		args: append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, trust.args()...),
 		env:  []string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}}
 	gate.start()
 	t.Cleanup(gate.stop)
