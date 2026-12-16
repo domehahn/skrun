@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/domehahn/skrun/internal/artifact"
+	"github.com/domehahn/skrun/internal/evaluation"
 	"github.com/domehahn/skrun/internal/gate"
 	"github.com/domehahn/skrun/internal/policy"
 	run "github.com/domehahn/skrun/internal/runtime"
@@ -50,18 +52,45 @@ func execCmd(args []string) error {
 	pkgFile := fs.String("package", "", "production: the package archive (.tgz/.zip) the artifact directory was unpacked from; skrun verifies that unpacking it reproduces the directory digest the authorization binds (and its package_digest)")
 	allowUnpinned := fs.Bool("allow-unpinned-executables", false, "production: run a command although the authorization pins no executable for it (the binary is then whatever PATH resolves to; refused by default)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
-	environment := fs.String("environment", "production", "environment this runtime serves; an authorization for another environment is refused (production mode)")
+	environment := fs.String("environment", "production", "environment this runtime serves; an authorization for another environment is refused (production mode); evaluation mode needs assurance-<name>")
+	evalMode := fs.Bool("evaluation", false, "evaluation mode: run ONE artifact tree once in the isolated assurance sandbox against a skeval Evaluation Authorization (no skgate decision; the receipt has mode \"evaluation\")")
+	evalAuthz := fs.String("evaluation-authorization", "", "evaluation: the signed Evaluation Authorization (DSSE application/vnd.skeval.evaluation-authorization.v1+json)")
+	evalKeys := fs.String("evaluation-key-file", "", "evaluation: trusted evaluation-authorizer public key(s): hex key or JSON key set (never the skgate decision key)")
+	evalReplay := fs.String("evaluation-replay-dir", "", "evaluation: directory of the single-use ledger (one file per consumed authorization id)")
+	narrowTimeout := fs.Int("narrow-timeout-seconds", 0, "evaluation: run with a SHORTER timeout than the authorization grants (above the grant is refused)")
+	narrowOutput := fs.Int64("narrow-max-output-bytes", 0, "evaluation: smaller output limit than granted")
+	narrowMem := fs.Int("narrow-max-memory-mb", 0, "evaluation: smaller memory limit than granted")
+	narrowPIDs := fs.Int("narrow-max-pids", 0, "evaluation: smaller process limit than granted")
+	narrowNoWrite := fs.Bool("narrow-no-workspace-write", false, "evaluation: read-only workspace even if the authorization grants writes")
+	runnerKeyID := fs.String("runner-key-id", "", "evaluation: key id (sha256:<hex>) of the evaluation runner this invocation acts for; the authorization must be issued to it")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 	if *art == "" {
 		return errors.New("--artifact-dir is required")
 	}
+	if !*evalMode && (*evalAuthz != "" || *evalKeys != "" || *evalReplay != "" || *runnerKeyID != "") {
+		return errors.New("--evaluation-authorization, --evaluation-key-file, --evaluation-replay-dir and --runner-key-id are only meaningful with --evaluation")
+	}
 
 	// The digest of the directory that is about to run is computed first: a production authorization is bound to exactly it.
 	got, err := artifact.DigestDirectory(*art)
 	if err != nil {
 		return fmt.Errorf("artifact integrity: %w", err)
+	}
+
+	if *evalMode {
+		var conflicting []string
+		for name, set := range map[string]bool{"--production": *prod, "--policy": *pp != "", "--authorization": *authzFile != "", "--skgate-url": *gateURL != "",
+			"--skgate-key-file": *skgateKeyFile != "", "--skgate-token-file": *tokenFile != "", "--allow-unpinned-executables": *allowUnpinned} {
+			if set {
+				conflicting = append(conflicting, name)
+			}
+		}
+		sortStrings(conflicting)
+		return execEvaluation(evalExecArgs{authorizationFile: *evalAuthz, keyFile: *evalKeys, replayDir: *evalReplay, runnerKeyID: *runnerKeyID, environment: *environment,
+			runID: *runID, attemptID: *attemptID, narrow: evaluation.Narrow{TimeoutSeconds: *narrowTimeout, MaxOutputBytes: *narrowOutput, MaxMemoryMB: *narrowMem, MaxPIDs: *narrowPIDs, NoWorkspaceWrite: *narrowNoWrite}, receiptPath: *receiptPath, signKeyFile: *signKeyFile, artifactDir: *art, workspace: *workspace, pkgFile: *pkgFile, captureOutput: *captureOutput,
+			conflicting: conflicting}, cmdArgs, got)
 	}
 
 	var (
@@ -224,24 +253,31 @@ func execCmd(args []string) error {
 	return runErr
 }
 
-// verifyPackageArchive checks, before anything is consumed, that the archive is the package the authorization was issued for (sha256 equals
-// package_digest when one is named) and that unpacking it yields exactly the directory digest the authorization binds (artifact_digest).
+// verifyPackageArchive checks an execution authorization's package binding (see verifyArchive).
 func verifyPackageArchive(archive string, authz policy.AuthorizationPayloadV1) error {
-	if authz.PackageDigest != "" {
+	return verifyArchive(archive, authz.PackageDigest, authz.ArtifactDigest)
+}
+
+// verifyArchive checks, before anything is consumed, that the archive is the package the authorization was issued for (sha256 equals
+// packageDigest when one is named) and that unpacking it yields exactly the directory digest the authorization binds (treeDigest).
+func verifyArchive(archive, packageDigest, treeDigest string) error {
+	if packageDigest != "" {
 		pd, err := artifact.FileSHA256(archive)
 		if err != nil {
 			return fmt.Errorf("--package: %w", err)
 		}
-		if pd != authz.PackageDigest {
-			return fmt.Errorf("--package has digest %s but the authorization is for package %s", pd, authz.PackageDigest)
+		if pd != packageDigest {
+			return fmt.Errorf("--package has digest %s but the authorization is for package %s", pd, packageDigest)
 		}
 	}
 	td, err := artifact.DigestArchive(archive)
 	if err != nil {
 		return fmt.Errorf("--package: %w", err)
 	}
-	if td != authz.ArtifactDigest {
-		return fmt.Errorf("unpacking --package yields tree digest %s, not the %s the authorization binds", td, authz.ArtifactDigest)
+	if td != treeDigest {
+		return fmt.Errorf("unpacking --package yields tree digest %s, not the %s the authorization binds", td, treeDigest)
 	}
 	return nil
 }
+
+func sortStrings(s []string) { sort.Strings(s) }

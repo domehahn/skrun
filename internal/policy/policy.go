@@ -21,6 +21,8 @@ type ResourceLimits struct {
 	MaxCPUs     int `json:"max_cpus,omitempty"`
 	MaxPIDs     int `json:"max_pids,omitempty"`
 	MaxFDs      int `json:"max_fds,omitempty"`
+	// MaxCPUSeconds bounds the CPU time of the command (RLIMIT_CPU). MaxCPUs above is a count of CPUs and is not enforced by the Linux backend.
+	MaxCPUSeconds int `json:"max_cpu_seconds,omitempty"`
 }
 
 type EgressRule struct {
@@ -116,7 +118,7 @@ func (p Policy) Validate() error {
 		}
 	}
 	if p.ResourceLimits != nil {
-		if p.ResourceLimits.MaxMemoryMB < 0 || p.ResourceLimits.MaxCPUs < 0 || p.ResourceLimits.MaxPIDs < 0 || p.ResourceLimits.MaxFDs < 0 {
+		if p.ResourceLimits.MaxMemoryMB < 0 || p.ResourceLimits.MaxCPUs < 0 || p.ResourceLimits.MaxPIDs < 0 || p.ResourceLimits.MaxFDs < 0 || p.ResourceLimits.MaxCPUSeconds < 0 {
 			return fmt.Errorf("resource limits values must be non-negative")
 		}
 	}

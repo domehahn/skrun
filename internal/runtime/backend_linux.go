@@ -52,16 +52,21 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	if req.Policy.AllowNetwork {
 		args = append(args, "--share-net")
 	}
-	if limits := req.Policy.ResourceLimits; limits != nil {
-		if limits.MaxMemoryMB > 0 {
-			bytes := int64(limits.MaxMemoryMB) * 1024 * 1024
-			args = append(args, "--rlimit-as", fmt.Sprintf("%d", bytes))
+	// Resource limits: bubblewrap has no --rlimit-* options (it fails with "Unknown option"), so they are applied by util-linux prlimit, which runs
+	// INSIDE the sandbox and execs the command after setting RLIMIT_AS / NPROC / NOFILE / CPU on itself (inherited by the command and everything it
+	// forks). prlimit is a hard dependency when limits are requested: a missing prlimit refuses the run (fail closed) instead of running unlimited.
+	limitArgs := PrlimitArgs(req.Policy.ResourceLimits)
+	var prlimit string
+	if len(limitArgs) > 0 {
+		var err error
+		if prlimit, err = exec.LookPath("prlimit"); err != nil {
+			return fmt.Errorf("resource limits are requested but prlimit (util-linux) is not installed: refusing to run without them: %w", err)
 		}
-		if limits.MaxPIDs > 0 {
-			args = append(args, "--rlimit-nproc", fmt.Sprintf("%d", limits.MaxPIDs))
+		if prlimit, err = filepath.EvalSymlinks(prlimit); err != nil {
+			return err
 		}
-		if limits.MaxFDs > 0 {
-			args = append(args, "--rlimit-nofile", fmt.Sprintf("%d", limits.MaxFDs))
+		if !underAny(prlimit, []string{"/usr", "/bin", "/lib", "/lib64"}) {
+			args = append(args, "--ro-bind", prlimit, prlimit)
 		}
 	}
 	args = append(args, "--chdir", "/workspace", "--clearenv", "--setenv", "PATH", os.Getenv("PATH"), "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8")
@@ -74,13 +79,31 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	if !filepath.IsAbs(req.Command) {
 		return fmt.Errorf("resolved command must be absolute")
 	}
-	args = append(args, "--", req.Command)
+	args = append(args, "--")
+	if prlimit != "" {
+		args = append(args, prlimit)
+		args = append(args, limitArgs...)
+		args = append(args, "--")
+	}
+	args = append(args, req.Command)
 	args = append(args, req.Args...)
 	cmd := exec.CommandContext(ctx, b.path, args...)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	return cmd.Run()
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	var sampler *pidSampler
+	if req.Usage != nil {
+		sampler = startPIDSampler(cmd.Process.Pid)
+	}
+	err = cmd.Wait()
+	req.Usage.record(cmd.ProcessState)
+	if sampler != nil {
+		req.Usage.PeakPIDs = sampler.Stop()
+	}
+	return err
 }
 
 // underAny reports whether p is inside one of the trees.

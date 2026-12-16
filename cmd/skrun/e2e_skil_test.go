@@ -152,15 +152,15 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		"schema_version": "1.0.0", "name": "e2e-skil", "environments": []string{"production"},
 		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": false,
 			"require_tree_digest": true, "review_requires_approval": true},
-		"signatures": map[string]any{"required": false, "trusted_identities": []string{},
-			"trusted_keys": []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}}},
-		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{},
-			"approver_keys": []map[string]any{{"id": "alice", "algorithm": "ed25519", "public_key_pem": apPEM}}},
-		"provenance": map[string]any{"required": false},
-		"risk":       map[string]any{"maximum": "medium"},
+		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
+		"provenance":   map[string]any{"required": false},
+		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
 			"executables": map[string]any{"echo": pinOf(t, "echo")}},
 	}
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}},
+		[]map[string]any{{"id": "alice", "algorithm": "ed25519", "public_key_pem": apPEM}})
 	polFile := filepath.Join(tmp, "policy.json")
 	pj, _ := json.Marshal(pol)
 	_ = os.WriteFile(polFile, pj, 0o600)
@@ -174,7 +174,7 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	const adminTok, runnerTok, authzTok = "admin-token-0123456789-abcdef", "runner-token-0123456789-abcdef", "authorizer-token-0123456789-abcdef"
 	addr := freeAddr(t)
 	gate := &skgateProc{t: t, bin: skgateBin, base: "http://" + addr,
-		args: []string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")},
+		args: append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, trust.args()...),
 		env:  []string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}}
 	gate.start()
 	t.Cleanup(gate.stop)

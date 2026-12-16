@@ -42,6 +42,14 @@ type Request struct {
 	AllowUnpinned bool
 	// Binding is copied into the receipt: which skgate decision, execution authorization, run and attempt this execution was authorized by.
 	Binding Binding
+	// Mode is receipt.ModeEvaluation for `skrun exec --evaluation` (empty: production or development). In evaluation mode the receipt also carries
+	// the Evaluation Authorization that allowed the run, the executable skrun resolved (path, sha256), the workspace writes it observed and the
+	// kernel's accounting of the process tree.
+	Mode                          string
+	EvaluationAuthorizationID     string
+	EvaluationAuthorizationDigest string
+	// Usage, when set, is filled by the backend with the CPU time and peak memory of the sandboxed process tree.
+	Usage *Usage
 }
 
 // Binding ties an execution to the skgate objects that authorized it.
@@ -152,6 +160,14 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		}
 	}
 	req.Command = absCmd
+	evaluation := req.Mode == receipt.ModeEvaluation
+	if evaluation {
+		rc.Mode, rc.EvaluationAuthorizationID, rc.EvaluationAuthorizationDigest = req.Mode, req.EvaluationAuthorizationID, req.EvaluationAuthorizationDigest
+		rc.ExecutablePath = absCmd
+		if sum, err := artifact.FileSHA256(absCmd); err == nil {
+			rc.ExecutableSHA256 = sum
+		}
+	}
 	privTmp, err := os.MkdirTemp("", "skrun-run-*")
 	if err != nil {
 		rc.Error = err.Error()
@@ -186,7 +202,28 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	defer cancel()
 	out := &limitedBuffer{max: req.Policy.MaxOutputBytes}
 	errOut := &limitedBuffer{max: req.Policy.MaxOutputBytes}
+	var wsBefore map[string]wsEntry
+	if evaluation {
+		if wsBefore, err = snapshotWorkspace(req.Workspace); err != nil {
+			rc.Error = "workspace snapshot: " + err.Error()
+			rc.FinishedAt = time.Now().UTC()
+			return rc, fmt.Errorf("workspace snapshot: %w", err)
+		}
+	}
 	err = backend.Run(ctx, req, out, errOut)
+	if evaluation {
+		if wsAfter, serr := snapshotWorkspace(req.Workspace); serr != nil {
+			rc.Error = "workspace snapshot after the run: " + serr.Error()
+			if err == nil {
+				err = fmt.Errorf("workspace snapshot after the run: %w", serr)
+			}
+		} else {
+			rc.ObservedWrites = diffWorkspace(wsBefore, wsAfter)
+			if rc.ObservedWrites == nil {
+				rc.ObservedWrites = []receipt.ObservedWrite{}
+			}
+		}
+	}
 
 	rawOut := out.buf.String()
 	rawErr := errOut.buf.String()
@@ -202,6 +239,9 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		DurationMS:  time.Since(started).Milliseconds(),
 	}
 
+	if evaluation && req.Usage != nil {
+		rc.ResourceUsage.CPUMS, rc.ResourceUsage.PeakMemoryKB, rc.ResourceUsage.PeakPIDs = req.Usage.CPUMS, req.Usage.PeakMemoryKB, req.Usage.PeakPIDs
+	}
 	if req.CaptureOutput || !req.Production {
 		rc.Stdout = rawOut
 		rc.Stderr = rawErr

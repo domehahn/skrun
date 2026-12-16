@@ -93,6 +93,7 @@ func receiptCmd(args []string) error {
 	fs := flag.NewFlagSet("receipt verify", flag.ContinueOnError)
 	rcPath := fs.String("receipt", "", "receipt file to verify")
 	pubKeyHex := fs.String("key", "", "Ed25519 public key in hex format")
+	mode := fs.String("mode", "production", "receipt mode to accept: production (a receipt with no mode member, also development runs) or evaluation (mode \"evaluation\", from exec --evaluation)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -110,6 +111,14 @@ func receiptCmd(args []string) error {
 	pubBytes, err := hex.DecodeString(*pubKeyHex)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
 		return errors.New("invalid Ed25519 public key hex string")
+	}
+	switch {
+	case *mode != "production" && *mode != "evaluation":
+		return errors.New("--mode must be production or evaluation")
+	case *mode == "production" && rc.Mode != "":
+		return fmt.Errorf("this is a %q mode receipt, not the receipt of a production execution (use --mode evaluation to verify it as an evaluation receipt)", rc.Mode)
+	case *mode == "evaluation" && rc.Mode != receipt.ModeEvaluation:
+		return errors.New("this receipt is not an evaluation receipt")
 	}
 	if err := rc.Verify(ed25519.PublicKey(pubBytes)); err != nil {
 		return fmt.Errorf("receipt verification failed: %w", err)

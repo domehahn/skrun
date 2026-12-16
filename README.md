@@ -98,6 +98,15 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
    * The authorization pins the executable per command (`executables`: resolved path, sha256). skrun refuses, before consuming, when `PATH` resolves
      the command to another file or the binary changed; a command without a pin is refused unless `--allow-unpinned-executables`.
 
+4b. **Evaluate an unadmitted artifact once** (skeval Evaluation Authorization, assurance environment, no skgate decision; see [docs/EVALUATION_MODE.md](docs/EVALUATION_MODE.md)):
+   ```bash
+   skrun exec --evaluation --evaluation-authorization ea.json --evaluation-key-file authorizer.pub --evaluation-replay-dir ./ea-used \
+     --runner-key-id sha256:<runner key id> --environment assurance-eval --artifact-dir tree/ --workspace ws/ \
+     --sign-key-file receipt.key --receipt receipt.json --capture-output -- /usr/bin/dash -c './scripts/run.sh'
+   skrun receipt verify --mode evaluation --receipt receipt.json --key <HEX_ED25519_PUBLIC_KEY>
+   ```
+   The authorization is single use, the receipt has `"mode": "evaluation"` and is refused by `receipt verify` without `--mode evaluation`.
+
 5. **Verify Cryptographically Signed Receipt**:
    ```bash
    skrun receipt verify --receipt /tmp/signed-receipt.json --key <HEX_ED25519_PUBLIC_KEY>
