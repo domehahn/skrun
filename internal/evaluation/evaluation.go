@@ -53,6 +53,12 @@ type Limits struct {
 	MaxExecutions int `json:"max_executions"`
 }
 
+// ExecutablePin pins one binary (a command or an interpreter) an evaluation may start, by base name and the sha256 of the file skrun resolves.
+type ExecutablePin struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+}
+
 type Capabilities struct {
 	Network         string       `json:"network"` // none | stub-only
 	Secrets         []string     `json:"secrets"` // must be empty
@@ -63,6 +69,9 @@ type Capabilities struct {
 	Model           string       `json:"model"` // scripted | provider
 	ModelBudget     *ModelBudget `json:"model_budget,omitempty"`
 	Limits          Limits       `json:"limits"`
+	// Executables are the binaries the evaluation may start (the command and its interpreters). At least one is required: an evaluation never runs
+	// whatever happens to be on the PATH.
+	Executables []ExecutablePin `json:"executables"`
 }
 
 // Payload mirrors skeval pkg/evalauth.Payload.
@@ -219,6 +228,16 @@ func (c *Capabilities) validate() error {
 	default:
 		return fmt.Errorf("model %q", c.Model)
 	}
+	if len(c.Executables) == 0 || len(c.Executables) > 32 {
+		return errors.New("the authorization pins no executable (capabilities.executables)")
+	}
+	seenPin := map[string]bool{}
+	for _, x := range c.Executables {
+		if x.Name == "" || x.Name != filepath.Base(x.Name) || x.Name == "." || x.Name == ".." || !digestRe.MatchString(x.SHA256) || seenPin[x.Name] {
+			return fmt.Errorf("executable pin %q is malformed or duplicated (a base name and sha256:<hex>)", x.Name)
+		}
+		seenPin[x.Name] = true
+	}
 	l := c.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxMemoryMB < 1 || l.MaxMemoryMB > 4096 || l.MaxPIDs < 1 || l.MaxPIDs > 512 ||
 		l.MaxOutputBytes < 1 || l.MaxOutputBytes > 16<<20 || l.MaxCPUSeconds < 1 || l.MaxCPUSeconds > 600 || l.MaxExecutions < 1 || l.MaxExecutions > 256 {
@@ -325,3 +344,18 @@ func (r ReplayStore) Consume(id, attempt string, maxExecutions int) error {
 
 // RunnerKeyID is the key id (sha256:<hex of the raw public key>) skeval uses for its runner key.
 func RunnerKeyID(pub ed25519.PublicKey) string { return policy.KeyIDOf(pub) }
+
+// CheckExecutable refuses a binary the authorization does not pin: the file skrun resolved for command must have exactly the pinned sha256 under its base
+// name. The sandbox then starts exactly that file.
+func (v *Verified) CheckExecutable(command, resolvedSHA256 string) error {
+	name := filepath.Base(command)
+	for _, x := range v.Payload.Capabilities.Executables {
+		if x.Name == name {
+			if x.SHA256 != resolvedSHA256 {
+				return fmt.Errorf("executable %q has sha256 %s, the authorization pins %s", name, resolvedSHA256, x.SHA256)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("executable %q is not pinned by the authorization", name)
+}

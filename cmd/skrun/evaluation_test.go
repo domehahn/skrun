@@ -72,7 +72,7 @@ func (e *evalEnv) payload(mut func(map[string]any)) map[string]any {
 		"suite_digest": "sha256:" + strings.Repeat("4", 64), "runner_key_id": e.runnerID, "task_id": "task-1", "run_id": "run-1",
 		"issued_at": now.Add(-time.Minute).Format(time.RFC3339), "expires_at": now.Add(20 * time.Minute).Format(time.RFC3339),
 		"capabilities": map[string]any{"network": "none", "secrets": []string{}, "production_data": false, "host_credentials": false, "docker_socket": false,
-			"workspace_write": false, "model": "scripted",
+			"workspace_write": false, "model": "scripted", "executables": pinsOf(e.t, "sh"),
 			"limits": map[string]any{"timeout_seconds": 20, "max_memory_mb": 512, "max_pids": 200, "max_output_bytes": 1 << 16, "max_cpu_seconds": 20, "max_executions": 3}},
 		"grants":    map[string]any{"execution": false, "admission": false, "promotion": false},
 		"issued_by": "assurance-authority", "key_id": policy.KeyIDOf(e.authPriv.Public().(ed25519.PublicKey)),
@@ -412,4 +412,22 @@ print('allocated')
 	if rc := readReceipt(t, e); !rc.TimedOut {
 		t.Fatalf("the authorized timeout was not enforced: %+v", rc)
 	}
+}
+
+// pinsOf pins the binaries the evaluation tests start, as skrun resolves them.
+func pinsOf(t *testing.T, names ...string) []map[string]string {
+	t.Helper()
+	var out []map[string]string
+	for _, n := range names {
+		p, err := exec.LookPath(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum, err := artifact.FileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, map[string]string{"name": n, "sha256": sum})
+	}
+	return out
 }

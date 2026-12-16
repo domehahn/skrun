@@ -31,6 +31,8 @@ type ResourceUsage struct {
 	// CPUMS and PeakMemoryKB are measured by the kernel for the sandboxed process tree and are reported in evaluation mode only.
 	CPUMS        int64 `json:"cpu_ms,omitempty"`
 	PeakMemoryKB int64 `json:"peak_memory_kb,omitempty"`
+	// PeakPIDs is the peak size of the sandboxed process tree as SAMPLED on Linux (a lower bound; it includes the sandbox wrappers). 0: not observed.
+	PeakPIDs int64 `json:"peak_pids,omitempty"`
 }
 
 // ModeEvaluation is the receipt mode of `skrun exec --evaluation`. A receipt of production mode carries no mode member at all (so production

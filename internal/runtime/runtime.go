@@ -240,7 +240,7 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	}
 
 	if evaluation && req.Usage != nil {
-		rc.ResourceUsage.CPUMS, rc.ResourceUsage.PeakMemoryKB = req.Usage.CPUMS, req.Usage.PeakMemoryKB
+		rc.ResourceUsage.CPUMS, rc.ResourceUsage.PeakMemoryKB, rc.ResourceUsage.PeakPIDs = req.Usage.CPUMS, req.Usage.PeakMemoryKB, req.Usage.PeakPIDs
 	}
 	if req.CaptureOutput || !req.Production {
 		rc.Stdout = rawOut

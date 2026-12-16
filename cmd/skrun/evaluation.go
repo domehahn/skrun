@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/domehahn/skrun/internal/artifact"
 	"github.com/domehahn/skrun/internal/evaluation"
 	"github.com/domehahn/skrun/internal/policy"
 	"github.com/domehahn/skrun/internal/receipt"
@@ -72,6 +73,17 @@ func execEvaluation(a evalExecArgs, cmdArgs []string, digest string) error {
 	}
 	if !pol.AllowsCommand(filepath.Base(command)) { // always true by construction; kept so a future change cannot silently drop the check
 		return fmt.Errorf("command %q is not allowed", command)
+	}
+	abs, lerr := exec.LookPath(command)
+	if lerr != nil {
+		return fmt.Errorf("command %q not found: %w", command, lerr)
+	}
+	sum, serr := artifact.FileSHA256(abs)
+	if serr != nil {
+		return fmt.Errorf("cannot hash the executable %s: %w", abs, serr)
+	}
+	if err := ea.CheckExecutable(command, sum); err != nil {
+		return fmt.Errorf("evaluation authorization refused: %w", err)
 	}
 	if a.pkgFile != "" {
 		if ea.Payload.PackageDigest == "" {

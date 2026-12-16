@@ -20,6 +20,7 @@ var (
 	spec   = "sha256:" + strings.Repeat("3", 64)
 	suite  = "sha256:" + strings.Repeat("4", 64)
 	runner = "sha256:" + strings.Repeat("5", 64)
+	shPin  = "sha256:" + strings.Repeat("6", 64)
 )
 
 func pae(t string, p []byte) []byte {
@@ -46,7 +47,8 @@ func (f fx) payload() map[string]any {
 		"issued_at": now.Add(-time.Minute).Format(time.RFC3339), "expires_at": now.Add(30 * time.Minute).Format(time.RFC3339),
 		"capabilities": map[string]any{"network": "none", "secrets": []string{}, "production_data": false, "host_credentials": false, "docker_socket": false,
 			"workspace_write": false, "model": "scripted",
-			"limits": map[string]any{"timeout_seconds": 30, "max_memory_mb": 256, "max_pids": 64, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 4}},
+			"executables": []map[string]string{{"name": "sh", "sha256": shPin}},
+			"limits":      map[string]any{"timeout_seconds": 30, "max_memory_mb": 256, "max_pids": 64, "max_output_bytes": 1 << 20, "max_cpu_seconds": 30, "max_executions": 4}},
 		"grants":    map[string]any{"execution": false, "admission": false, "promotion": false},
 		"issued_by": "assurance-authority", "key_id": policy.KeyIDOf(f.priv.Public().(ed25519.PublicKey)),
 	}

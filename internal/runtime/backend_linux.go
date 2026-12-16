@@ -91,8 +91,18 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	err = cmd.Run()
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	var sampler *pidSampler
+	if req.Usage != nil {
+		sampler = startPIDSampler(cmd.Process.Pid)
+	}
+	err = cmd.Wait()
 	req.Usage.record(cmd.ProcessState)
+	if sampler != nil {
+		req.Usage.PeakPIDs = sampler.Stop()
+	}
 	return err
 }
 

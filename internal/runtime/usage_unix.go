@@ -8,7 +8,8 @@ import (
 )
 
 // Usage receives the kernel's accounting of the sandboxed process tree (evaluation mode).
-type Usage struct{ CPUMS, PeakMemoryKB int64 }
+// PeakPIDs is the sampled peak size of the process tree (Linux only; 0 where it is not observed).
+type Usage struct{ CPUMS, PeakMemoryKB, PeakPIDs int64 }
 
 func (u *Usage) record(ps *os.ProcessState) {
 	if u == nil || ps == nil {
