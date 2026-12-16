@@ -5,6 +5,7 @@ Breaks each security-relevant check once, requires that the Linux test run (scri
 file byte for byte. Exit status 0 only if every mutant was killed.
 usage: scripts/mutation_check_evaluation.py
 """
+import os
 import shlex
 import subprocess
 import sys
@@ -77,6 +78,8 @@ def main():
         signal.signal(sg, lambda *a: sys.exit(143))
     killed = survived = 0
     for name, f, old, new in M:
+        if os.environ.get('MUT_ONLY') and not any(o in name for o in os.environ['MUT_ONLY'].split('|')):
+            continue  # MUT_ONLY=a|b runs only the mutants whose name contains one of the parts
         edits = f if isinstance(f, list) else [(f, old, new)]
         saved, broken = {}, False
         for ef, eo, _ in edits:
