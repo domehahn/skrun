@@ -57,6 +57,11 @@ M = [
     ('limits: cpu limit dropped', 'internal/runtime/limits.go', 'a = append(a, fmt.Sprintf("--cpu=%d", l.MaxCPUSeconds))', ''),
     ('limits: pid limit dropped', 'internal/runtime/limits.go', 'a = append(a, fmt.Sprintf("--nproc=%d", l.MaxPIDs))', ''),
     ('linux backend: bubblewrap rlimit option (the original bug)', 'internal/runtime/backend_linux.go', '\targs = append(args, "--chdir", "/workspace",', '\targs = append(args, "--rlimit-as", "1073741824")\n\targs = append(args, "--chdir", "/workspace",'),
+    ('evaluation: an unpinned executable starts', 'cmd/skrun/evaluation.go', 'if err := ea.CheckExecutable(command, sum); err != nil {', 'if false {'),
+    ('evaluation: another file under a pinned name starts', 'internal/evaluation/evaluation.go', 'if x.SHA256 != resolvedSHA256 {', 'if false {'),
+    ('evaluation: an authorization without pins verifies', 'internal/evaluation/evaluation.go', 'if len(c.Executables) == 0 || len(c.Executables) > 32 {', 'if false {'),
+    ('evaluation: a pin may be a path', 'internal/evaluation/evaluation.go', 'x.Name != filepath.Base(x.Name) ||', 'false ||'),
+    ('runtime: peak pids not reported', 'internal/runtime/runtime.go', 'rc.ResourceUsage.PeakPIDs = req.Usage.CPUMS, req.Usage.PeakMemoryKB, req.Usage.PeakPIDs', 'rc.ResourceUsage.PeakPIDs = req.Usage.CPUMS, req.Usage.PeakMemoryKB, 0'),
 ]
 
 
