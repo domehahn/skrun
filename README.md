@@ -156,6 +156,10 @@ the execution authorization API), runs `skgate serve --production` and the real 
 refusal of the admission decision, run binding, single use, retry, restart, skgate down, mid-run revocation and a modified artifact. It is skipped,
 with a message, only when no skgate checkout exists. Its evidence is a fixture until skil ships an evidence CLI (skil issue #130); set
 `SKRUN_E2E_EVIDENCE_CMD` to a command called as `<cmd> <artifact-dir> <out-dir>` that writes `evidence.dsse.json` and `evidence-key.pem` to use the real one.
+Against skgate main both end-to-end tests satisfy skgate's production invariants (docs/PRODUCTION_INVARIANTS.md there): the policy sets
+`require_evaluation`, `require_complete` and `require_tree_digest`, the request carries a Verified Evaluation signed by a test evaluation-verifier
+key (a test vector, not a real skeval run), the decision and evaluation-authorizer keys are held by a loopback OpenBao Transit stub and the gate
+runs with `--gate-id` (`cmd/skrun/skgate_production_helper_test.go`).
 
 ---
 

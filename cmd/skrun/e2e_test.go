@@ -36,6 +36,10 @@ import (
 // skgate to a real `skrun exec --production --package`, is TestEndToEndRealSkilEvidence (e2e_skil_test.go, needs $SKIL_SRC). The older
 // SKRUN_E2E_EVIDENCE_CMD hook (<cmd> <artifact-dir> <out-dir>) still works here, but its evidence is about a directory digest, not about a skil
 // package, so it cannot carry skil's tree-digest mapping; use the real-evidence test instead.
+//
+// skgate main enforces its production invariants (docs/PRODUCTION_INVARIANTS.md): the policy sets require_evaluation, require_complete and
+// require_tree_digest, the request carries a Verified Evaluation signed by an evaluation-verifier key (test vector), the decision and
+// evaluation-authorizer keys are in a loopback Transit stub and the gate has a --gate-id (skgate_production_helper_test.go).
 
 func skgateSrc(t *testing.T) string {
 	t.Helper()
@@ -112,7 +116,8 @@ func makeEvidence(t *testing.T, tmp, artDir, digest string) (map[string]any, str
 	issued := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	ev := map[string]any{
 		"schema_version": "1.0", "provider": "skil", "provider_version": "0.6.0",
-		"subject":      map[string]any{"digest": digest, "artifact_type": "compiled-skill", "name": "e2e"},
+		// tree_digest: production requires the signed evidence to name the unpacked tree skrun binds (here the directory IS the artifact)
+		"subject":      map[string]any{"digest": digest, "tree_digest": digest, "artifact_type": "compiled-skill", "name": "e2e"},
 		"scan":         map[string]any{"status": "PASS", "verdict": "CLEAR", "critical_count": 0, "high_count": 0, "medium_count": 0, "low_count": 0},
 		"verification": map[string]any{"declared_vs_observed_match": true, "mismatches": []string{}},
 		"assurance":    map[string]any{"closure_state": "SAFE", "completeness_classification": "FULL", "completion_ratio": 1},
@@ -208,7 +213,10 @@ func TestEndToEndProductionExecution(t *testing.T) {
 
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "e2e", "environments": []string{"production"},
-		"assurance":    map[string]any{"provider": "skil", "minimum_version": "0.6.0", "maximum_age": "168h", "require_complete": true},
+		// every production invariant (require_evaluation, require_complete, require_tree_digest) and the evaluation block that authorizes the
+		// production Verified Evaluation (adp-harness, attested provider model, pinned driver and runner key)
+		"assurance":    productionAssurance("0.6.0"),
+		"evaluation":   productionEvaluationPolicy(),
 		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
@@ -221,7 +229,8 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	pb, _ := json.Marshal(pol)
 	_ = os.WriteFile(polFile, pb, 0o600)
 
-	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}}, nil)
+	vk := newVerifierKey(t)
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}, vk.trusted()}, nil)
 	// the policy validator is the migration gate: it accepts this policy
 	if b, err := exec.Command(skgateBin, "policy", "validate", "--policy", polFile).CombinedOutput(); err != nil {
 		t.Fatalf("skgate policy validate: %v\n%s", err, b)
@@ -233,10 +242,17 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	}
 
 	const adminTok, runnerTok, authzTok = "admin-token-0123456789-abcdef", "runner-token-0123456789-abcdef", "authorizer-token-0123456789-abcdef"
+	// D8: production keys live in OpenBao Transit (a loopback stub holding the keygen'd decision key, whose .pub skrun pins); --gate-id is required
+	transit, keyArgs, keyEnv := productionGate(t, keyFile)
 	addr := freeAddr(t)
 	gate := &skgateProc{t: t, bin: skgateBin, base: "http://" + addr,
-		args: append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, trust.args()...),
-		env:  []string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}}
+		args: append(append([]string{"serve", "--production", "--policy", polFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, keyArgs...), trust.args()...),
+		env:  append([]string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}, keyEnv...)}
+	// the same production gate refuses a decision key file (D8)
+	fileKeyArgs := append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--gate-id", skgateGateID, "--addr", freeAddr(t), "--data-dir", filepath.Join(tmp, "data-filekey")}, trust.args()...)
+	if b, err := exec.Command(skgateBin, fileKeyArgs...).CombinedOutput(); err == nil {
+		t.Fatalf("skgate --production accepted a decision key file: %s", b)
+	}
 	gate.start()
 	t.Cleanup(gate.stop)
 
@@ -272,6 +288,11 @@ func TestEndToEndProductionExecution(t *testing.T) {
 
 	evalReq := map[string]any{"subject": map[string]any{"name": "e2e", "version": "1.0.0", "digest": digest}, "environment": "production",
 		"evidence": map[string]any{"subject_digest": digest, "security_evidence": evEnv}}
+	// require_evaluation: without a Verified Evaluation there is no ALLOW
+	if code, resp := call(adminTok, "POST", "/api/v1/evaluate", evalReq); code != 200 || !strings.Contains(string(resp), "SKGATE-EVALUATION-MISSING") || strings.Contains(string(resp), `"decision":"ALLOW"`) {
+		t.Fatalf("ALLOW without a verified evaluation (%d): %s", code, resp)
+	}
+	evalReq["evidence"].(map[string]any)["verified_evaluation"] = vk.sign(productionEvaluation(digest, digest, vk.id, time.Now()))
 	code, resp := call(adminTok, "POST", "/api/v1/evaluate", evalReq)
 	var dec struct {
 		DecisionID     string          `json:"decision_id"`
@@ -281,6 +302,9 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	}
 	if err := json.Unmarshal(resp, &dec); err != nil || code != 200 || dec.Decision != "ALLOW" || len(dec.SignedDecision) == 0 {
 		t.Fatalf("no signed ALLOW (%d): %s\n%s", code, resp, gate.logs.String())
+	}
+	if transit.signCount() == 0 {
+		t.Fatal("the decision was not signed through Transit")
 	}
 	decFile := filepath.Join(tmp, "admission-decision.json")
 	_ = os.WriteFile(decFile, resp, 0o600)
