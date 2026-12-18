@@ -3,24 +3,16 @@ package artifact
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
-	"path"
-	"sort"
 	"strings"
-)
-
-// Limits bound what skrun reads from a package archive it is only verifying.
-const (
-	maxArchiveBytes = 100 << 20
-	maxFileBytes    = 4 << 20
-	maxTotalBytes   = 100 << 20
-	maxFiles        = 10_000
+	"unicode/utf8"
 )
 
 // FileSHA256 is "sha256:<hex>" of the file: the package digest an execution authorization names (package_digest).
@@ -37,177 +29,335 @@ func FileSHA256(p string) (string, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
-type archiveFile struct {
-	path string
-	data []byte
+// DigestArchive returns the tree digest (skillspec docs/tree-digest.md) of what unpacking the .tgz/.tar.gz/.zip would produce, without writing
+// anything to disk, under the default limits. skrun verifies with it that the archive named by an execution authorization (package_digest)
+// unpacks to the tree digest the authorization binds. Every input the spec refuses is refused (a *RefusalError), never skipped or cleaned up.
+func DigestArchive(archive string) (string, error) {
+	return DigestArchiveLimits(archive, DefaultLimits())
 }
 
-// DigestArchive returns the directory digest (DigestDirectory framing) of what unpacking the .tgz/.tar.gz/.zip would produce, without
-// writing anything to disk. It applies the rules skil uses when it computes subject.tree_digest: regular files only; symlinks, hardlinks,
-// devices, absolute or escaping paths and case-colliding names are refused; and the single packaging directory is removed when all paths
-// share one top-level directory and <dir>/SKILL.md exists. skrun verifies with it that the archive named by an execution authorization
-// (package_digest) unpacks to the directory digest the authorization binds.
-func DigestArchive(archive string) (string, error) {
-	st, err := os.Stat(archive)
-	if err != nil {
-		return "", err
-	}
-	if st.Size() > maxArchiveBytes {
-		return "", errors.New("archive exceeds the size limit")
-	}
+// DigestArchiveLimits is DigestArchive with explicit limits.
+func DigestArchiveLimits(archive string, lim Limits) (string, error) {
 	lower := strings.ToLower(archive)
-	var files []archiveFile
+	var tgz bool
 	switch {
 	case strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".tar.gz"):
-		files, err = readTGZ(archive)
+		tgz = true
 	case strings.HasSuffix(lower, ".zip"):
-		files, err = readZIP(archive)
 	default:
-		return "", errors.New("package must be a .tgz, .tar.gz or .zip archive")
+		return "", refuse(RefusalUnsupportedFormat, "package must be a .tgz, .tar.gz or .zip archive")
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", refuse(RefusalInvalidArchive, "the archive is not a regular file")
+	}
+	if st.Size() > lim.MaxArchiveBytes {
+		return "", refuse(RefusalLimitExceeded, "archive exceeds %d bytes", lim.MaxArchiveBytes)
+	}
+	b := newTreeBuilder(lim)
+	if tgz {
+		err = readTGZ(f, b)
+	} else {
+		err = readZIP(f, st.Size(), b)
 	}
 	if err != nil {
 		return "", err
 	}
-	if len(files) == 0 {
-		return "", errors.New("package contains no regular files")
-	}
-	files = stripPackagingRoot(files)
-	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	h := sha256.New()
-	for _, f := range files {
-		_, _ = io.WriteString(h, "path\x00"+f.path+"\x00")
-		_, _ = h.Write(f.data)
-		_, _ = io.WriteString(h, "\x00end\x00")
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func safePath(name string) (string, error) {
-	clean := path.Clean(name)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || strings.ContainsRune(name, 0) {
-		return "", fmt.Errorf("unsafe archive path %q", name)
-	}
-	return clean, nil
-}
-
-func stripPackagingRoot(files []archiveFile) []archiveFile {
-	prefix, entry := "", false
-	for _, f := range files {
-		i := strings.IndexByte(f.path, '/')
-		if i <= 0 {
-			return files
-		}
-		if prefix == "" {
-			prefix = f.path[:i]
-		} else if f.path[:i] != prefix {
-			return files
-		}
-		if f.path == prefix+"/SKILL.md" {
-			entry = true
-		}
-	}
-	if !entry {
-		return files
-	}
-	out := make([]archiveFile, len(files))
-	for i, f := range files {
-		out[i] = archiveFile{path: strings.TrimPrefix(f.path, prefix+"/"), data: f.data}
-	}
-	return out
-}
-
-type collector struct {
-	files []archiveFile
-	seen  map[string]bool
-	total int64
-}
-
-func (c *collector) add(name string, size int64, r io.Reader) error {
-	p, err := safePath(name)
+	files, err := b.finish(true)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if c.seen == nil {
-		c.seen = map[string]bool{}
-	}
-	if c.seen[strings.ToLower(p)] {
-		return fmt.Errorf("duplicate or case-colliding archive path: %s", p)
-	}
-	c.seen[strings.ToLower(p)] = true
-	if size < 0 || size > maxFileBytes {
-		return fmt.Errorf("archive member too large: %s", p)
-	}
-	c.total += size
-	if c.total > maxTotalBytes || len(c.files) >= maxFiles {
-		return errors.New("archive resource limit exceeded")
-	}
-	data, err := io.ReadAll(io.LimitReader(r, maxFileBytes+1))
-	if err != nil || len(data) > maxFileBytes {
-		return fmt.Errorf("read archive member %s failed", p)
-	}
-	c.files = append(c.files, archiveFile{path: p, data: data})
-	return nil
+	return frame(files, nil)
 }
 
-func readTGZ(p string) ([]archiveFile, error) {
-	f, err := os.Open(p)
+// readTGZ reads a (multistream) gzip tar stream (§5.1). Go's archive/tar verifies header checksums, refuses a zero block followed by data,
+// applies pax path/size records, GNU long names and the ustar prefix, maps the V7 NUL typeflag to a regular file (or a directory for a name
+// ending in '/'), and stops reading at the end-of-archive marker, so trailing data is never read.
+func readTGZ(r io.Reader, b *treeBuilder) error {
+	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return nil, fmt.Errorf("invalid gzip: %w", err)
+		return refuse(RefusalInvalidArchive, "not a gzip stream: %v", err)
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
-	var c collector
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return c.files, nil
+			return nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("invalid tar: %w", err)
+			return refuse(RefusalInvalidArchive, "tar: %v", err)
 		}
-		if h.Typeflag == tar.TypeDir {
-			continue
-		}
-		if h.Typeflag != tar.TypeReg && h.Typeflag != 0 {
-			return nil, fmt.Errorf("non-regular archive member rejected: %s", h.Name)
-		}
-		if err := c.add(h.Name, h.Size, tr); err != nil {
-			return nil, err
+		switch h.Typeflag {
+		case tar.TypeXGlobalHeader:
+			return refuse(RefusalPaxGlobalHeader, "pax global header")
+		case tar.TypeDir:
+			if h.Size != 0 {
+				return refuse(RefusalUnsafePath, "directory member %q declares data", h.Name)
+			}
+			if err := b.addDir(h.Name); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			for k := range h.PAXRecords {
+				if strings.HasPrefix(k, "GNU.sparse.") {
+					return refuse(RefusalNonRegular, "sparse member %q", h.Name)
+				}
+			}
+			p, err := b.addFile(h.Name, h.Size)
+			if err != nil {
+				return err
+			}
+			data, err := b.readMember(p, h.Size, tr)
+			if err != nil {
+				return err
+			}
+			b.files = append(b.files, treeFile{path: p, data: data})
+		default:
+			return refuse(RefusalNonRegular, "member %q has typeflag %q", h.Name, h.Typeflag)
 		}
 	}
 }
 
-func readZIP(p string) ([]archiveFile, error) {
-	zr, err := zip.OpenReader(p)
+// zip constants
+const (
+	zipCentralSig = 0x02014b50
+	zipLocalSig   = 0x04034b50
+	zipEndSig     = 0x06054b50
+	zipEnd64Sig   = 0x06064b50
+	zipLoc64Sig   = 0x07064b50
+)
+
+type zipCentral struct {
+	name     []byte
+	creator  uint16 // high byte of "version made by"
+	flags    uint16
+	method   uint16
+	extAttr  uint32
+	usize    uint64
+	localOff uint64
+}
+
+// readZIP reads a zip archive (§5.2). The central directory is parsed here as well as by archive/zip: Go does not expose the local header
+// offsets, and the local header name must equal the central one byte for byte.
+func readZIP(f io.ReaderAt, size int64, b *treeBuilder) error {
+	cd, base, err := parseCentralDirectory(f, size, b.lim.MaxEntries)
 	if err != nil {
-		return nil, fmt.Errorf("invalid zip: %w", err)
+		return err
 	}
-	defer zr.Close()
-	if len(zr.File) > maxFiles {
-		return nil, errors.New("archive file count limit exceeded")
+	zr, err := zip.NewReader(f, size)
+	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+		return refuse(RefusalInvalidArchive, "zip: %v", err)
 	}
-	var c collector
-	for _, e := range zr.File {
-		if e.FileInfo().IsDir() {
+	if len(zr.File) != len(cd) {
+		return refuse(RefusalInvalidArchive, "zip: central directory has %d entries, the reader found %d", len(cd), len(zr.File))
+	}
+	for i, e := range cd {
+		zf := zr.File[i]
+		if zf.Name != string(e.name) {
+			return refuse(RefusalInvalidArchive, "zip: central directory entry %d is ambiguous", i)
+		}
+		var lh [30]byte
+		if _, err := f.ReadAt(lh[:], base+int64(e.localOff)); err != nil || binary.LittleEndian.Uint32(lh[0:]) != zipLocalSig {
+			return refuse(RefusalInvalidArchive, "zip: no local header for %q", e.name)
+		}
+		ln := make([]byte, binary.LittleEndian.Uint16(lh[26:]))
+		if _, err := f.ReadAt(ln, base+int64(e.localOff)+30); err != nil || !bytes.Equal(ln, e.name) {
+			return refuse(RefusalZipNameMismatch, "zip: local header name %q differs from central directory name %q", ln, e.name)
+		}
+		if e.flags&0x1 != 0 {
+			return refuse(RefusalZipEncrypted, "zip: entry %q is encrypted", e.name)
+		}
+		name := string(e.name)
+		if e.flags&0x800 != 0 {
+			if !utf8.ValidString(name) {
+				return refuse(RefusalInvalidNameEncoding, "zip: entry name %q is flagged UTF-8 but is not", name)
+			}
+		} else {
+			for _, c := range e.name {
+				if c >= 0x80 {
+					return refuse(RefusalInvalidNameEncoding, "zip: non-ASCII entry name %q without the UTF-8 flag", name)
+				}
+			}
+		}
+		unixCreator := e.creator == 3 || e.creator == 19
+		dosCreator := e.creator == 0 || e.creator == 11 || e.creator == 14
+		unixType := (e.extAttr >> 16) & 0xF000
+		if strings.HasSuffix(name, "/") {
+			if (unixCreator && unixType != 0 && unixType != 0x4000) || e.usize != 0 {
+				return refuse(RefusalUnsafePath, "zip: directory entry %q has data or a non-directory type", name)
+			}
+			if err := b.addDir(name); err != nil {
+				return err
+			}
 			continue
 		}
-		if !e.Mode().IsRegular() {
-			return nil, fmt.Errorf("non-regular archive member rejected: %s", e.Name)
+		if unixCreator && unixType != 0 && unixType != 0x8000 {
+			return refuse(RefusalNonRegular, "zip: entry %q has a non-regular Unix type", name)
 		}
-		rc, err := e.Open()
+		if dosCreator && e.extAttr&0x10 != 0 {
+			return refuse(RefusalNonRegular, "zip: entry %q has the MS-DOS directory attribute", name)
+		}
+		if e.method != zip.Store && e.method != zip.Deflate {
+			return refuse(RefusalZipUnsupportedMethod, "zip: entry %q uses compression method %d", name, e.method)
+		}
+		if e.usize > uint64(1<<62) {
+			return refuse(RefusalLimitExceeded, "zip: entry %q is too large", name)
+		}
+		p, err := b.addFile(name, int64(e.usize))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		err = c.add(e.Name, int64(e.UncompressedSize64), rc)
+		rc, err := zf.Open()
+		if err != nil {
+			return refuse(RefusalInvalidArchive, "zip: %q: %v", name, err)
+		}
+		data, err := b.readMember(p, int64(e.usize), rc) // reading to EOF makes archive/zip check the CRC
 		_ = rc.Close()
 		if err != nil {
-			return nil, err
+			return err
+		}
+		b.files = append(b.files, treeFile{path: p, data: data})
+	}
+	return nil
+}
+
+// parseCentralDirectory finds the end record (zip64 included) and parses every central directory header. It mirrors archive/zip's choice of
+// base offset (data prepended to the archive) so both parsers read the same entries.
+func parseCentralDirectory(f io.ReaderAt, size int64, maxEntries int) ([]zipCentral, int64, error) {
+	bad := func(what string) ([]zipCentral, int64, error) {
+		return nil, 0, refuse(RefusalInvalidArchive, "zip: %s", what)
+	}
+	tailLen := int64(22 + 65535)
+	if tailLen > size {
+		tailLen = size
+	}
+	tail := make([]byte, tailLen)
+	if _, err := f.ReadAt(tail, size-tailLen); err != nil && !errors.Is(err, io.EOF) {
+		return bad("cannot read the end of the archive")
+	}
+	end := -1
+	for i := len(tail) - 22; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(tail[i:]) == zipEndSig && i+22+int(binary.LittleEndian.Uint16(tail[i+20:])) <= len(tail) {
+			end = i
+			break
 		}
 	}
-	return c.files, nil
+	if end < 0 {
+		return bad("no end of central directory record")
+	}
+	endOff := size - tailLen + int64(end)
+	rec := tail[end:]
+	records := uint64(binary.LittleEndian.Uint16(rec[10:]))
+	dirSize := uint64(binary.LittleEndian.Uint32(rec[12:]))
+	dirOff := uint64(binary.LittleEndian.Uint32(rec[16:]))
+	if records == 0xffff || dirSize == 0xffffffff || dirOff == 0xffffffff {
+		var loc [20]byte
+		if endOff >= 20 {
+			if _, err := f.ReadAt(loc[:], endOff-20); err == nil && binary.LittleEndian.Uint32(loc[:]) == zipLoc64Sig {
+				off64 := int64(binary.LittleEndian.Uint64(loc[8:]))
+				var e64 [56]byte
+				if off64 < 0 || off64 > size-56 {
+					return bad("bad zip64 end record offset")
+				}
+				if _, err := f.ReadAt(e64[:], off64); err != nil || binary.LittleEndian.Uint32(e64[:]) != zipEnd64Sig {
+					return bad("bad zip64 end record")
+				}
+				records = binary.LittleEndian.Uint64(e64[32:])
+				dirSize = binary.LittleEndian.Uint64(e64[40:])
+				dirOff = binary.LittleEndian.Uint64(e64[48:])
+				endOff = off64
+			}
+		}
+	}
+	if records > uint64(maxEntries) {
+		return nil, 0, refuse(RefusalLimitExceeded, "zip: more than %d entries", maxEntries)
+	}
+	if dirSize > uint64(size) || dirOff > uint64(size) {
+		return bad("central directory out of range")
+	}
+	base := endOff - int64(dirSize) - int64(dirOff)
+	if o := base + int64(dirOff); o < 0 || o >= size {
+		if !(records == 0 && o == endOff) {
+			return bad("central directory out of range")
+		}
+	}
+	if base > 0 { // archive/zip: prefer base 0 when a central header is found there
+		var sig [4]byte
+		if _, err := f.ReadAt(sig[:], int64(dirOff)); err == nil && binary.LittleEndian.Uint32(sig[:]) == zipCentralSig {
+			base = 0
+		}
+	}
+	off := base + int64(dirOff)
+	out := make([]zipCentral, 0, records)
+	for i := uint64(0); i < records; i++ {
+		var h [46]byte
+		if _, err := f.ReadAt(h[:], off); err != nil || binary.LittleEndian.Uint32(h[:]) != zipCentralSig {
+			return bad("malformed central directory header")
+		}
+		nl, el, cl := int64(binary.LittleEndian.Uint16(h[28:])), int64(binary.LittleEndian.Uint16(h[30:])), int64(binary.LittleEndian.Uint16(h[32:]))
+		var e zipCentral
+		e.creator = binary.LittleEndian.Uint16(h[4:]) >> 8
+		e.flags = binary.LittleEndian.Uint16(h[8:])
+		e.method = binary.LittleEndian.Uint16(h[10:])
+		usize32 := binary.LittleEndian.Uint32(h[24:])
+		csize32 := binary.LittleEndian.Uint32(h[20:])
+		e.usize = uint64(usize32)
+		e.extAttr = binary.LittleEndian.Uint32(h[38:])
+		e.localOff = uint64(binary.LittleEndian.Uint32(h[42:]))
+		buf := make([]byte, nl+el)
+		if _, err := f.ReadAt(buf, off+46); err != nil {
+			return bad("truncated central directory")
+		}
+		e.name = buf[:nl]
+		extra := buf[nl:]
+		for len(extra) >= 4 {
+			id, sz := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+			if 4+sz > len(extra) {
+				break
+			}
+			if id == 0x0001 {
+				d := extra[4 : 4+sz]
+				take := func() (uint64, bool) {
+					if len(d) < 8 {
+						return 0, false
+					}
+					v := binary.LittleEndian.Uint64(d)
+					d = d[8:]
+					return v, true
+				}
+				var ok bool
+				if usize32 == 0xffffffff {
+					if e.usize, ok = take(); !ok {
+						return bad("malformed zip64 extra field")
+					}
+				}
+				if csize32 == 0xffffffff {
+					if _, ok = take(); !ok {
+						return bad("malformed zip64 extra field")
+					}
+				}
+				if e.localOff == 0xffffffff {
+					if e.localOff, ok = take(); !ok {
+						return bad("malformed zip64 extra field")
+					}
+				}
+			}
+			extra = extra[4+sz:]
+		}
+		if e.localOff > uint64(size) {
+			return bad("local header offset out of range")
+		}
+		out = append(out, e)
+		off += 46 + nl + el + cl
+	}
+	return out, base, nil
 }
