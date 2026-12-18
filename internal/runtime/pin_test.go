@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -19,6 +20,15 @@ func digestOf(t *testing.T, p string) string {
 	}
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// exeName is the file name exec.LookPath finds for command: on Windows only names with a PATHEXT extension are executables, so a planted
+// "echo" without one would never be found and the poisoning would not be exercised.
+func exeName(command string) string {
+	if goruntime.GOOS == "windows" {
+		return command + ".exe"
+	}
+	return command
 }
 
 func runEcho(t *testing.T, pin *policy.ExecutablePin, production, allowUnpinned bool) (string, error) {
@@ -68,7 +78,7 @@ func TestExecutablePinRefusesAPoisonedPath(t *testing.T) {
 	}
 	pin := policy.ExecutablePin{Command: "echo", Path: real, SHA256: digestOf(t, real)}
 	evil := t.TempDir()
-	if err := os.WriteFile(filepath.Join(evil, "echo"), []byte("#!/bin/sh\necho pwned\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(evil, exeName("echo")), []byte("#!/bin/sh\necho pwned\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", evil+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -81,7 +91,7 @@ func TestExecutablePinRefusesAPoisonedPath(t *testing.T) {
 // A pinned binary whose content changed after issuance is refused even though its path is unchanged.
 func TestExecutablePinRefusesAReplacedBinary(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "tool")
+	bin := filepath.Join(dir, exeName("tool"))
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho v1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

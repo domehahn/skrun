@@ -28,9 +28,11 @@ import (
 // keys the test generates. Checkouts: $SKGATE_SRC and $SKIL_SRC (default ../skgate and ../skil next to this repository); the test is skipped,
 // with a message, when either is missing.
 //
-// What this test does NOT do: the evidence is honestly `complete=false` (skil has no CLI that runs an evaluation against a real agent runtime, so
-// the `evaluation` check is `skipped`). The test policy therefore sets assurance.require_complete=false; production policies must keep it true. The
-// skgate unit tests cover the same evidence under require_complete=true (DENY SKGATE-ASSURANCE-INCOMPLETE).
+// Production invariants (skgate main): the policy keeps require_complete, require_evaluation and require_tree_digest true. skil derives the
+// `evaluation` check (and so complete=true) from a skeval Verified Evaluation, and skgate verifies the same Verified Evaluation again. What this
+// test does NOT do: run skeval. The Verified Evaluation is a test vector signed by a test evaluation-verifier key (skgate's and skil's documented
+// test pattern, see skgate_production_helper_test.go), because a real production evaluation needs the ADP agent harness with an attested provider
+// model. Everything else (skil package, signature, provenance, evidence, skgate, skrun) is the real binary.
 
 func skilSrc(t *testing.T) string {
 	t.Helper()
@@ -103,9 +105,23 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	mustRun(t, skilBin, "package", "sign", pkg, "--signing-key", author.File, "--output", sig)
 	mustRun(t, skilBin, "provenance", "create", pkg, "--repository", "https://example.test/repo", "--commit", "0123456789abcdef", "--builder", "ci-builder", "--signing-key", author.File, "--output", prov)
 	_ = os.WriteFile(osv, []byte("{}"), 0o600)
+	// the Verified Evaluation (test vector signed by a test evaluation-verifier key, see skgate_production_helper_test.go) is bound to the package
+	// digest and to the package's tree digest; skil derives the evaluation check from it and skgate verifies it again
+	treeDigest, err := artifact.DigestArchive(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vk := newVerifierKey(t)
+	ve := vk.sign(productionEvaluation(pkgDigest, treeDigest, vk.id, time.Now()))
+	veFile, veKeys := filepath.Join(tmp, "verified-evaluation.dsse.json"), filepath.Join(tmp, "evaluation-verifier-keys.json")
+	vb, _ := json.Marshal(ve)
+	_ = os.WriteFile(veFile, vb, 0o600)
+	vkb, _ := json.Marshal(map[string]string{vk.id: base64.StdEncoding.EncodeToString(vk.pub)})
+	_ = os.WriteFile(veKeys, vkb, 0o600)
 	evFile := filepath.Join(tmp, "evidence.dsse.json")
 	mustRun(t, skilBin, "evidence", "emit", pkg, "--runner-id", "ci-runner-1", "--output", evFile, "--osv", "--osv-offline", "--osv-cache", osv, "--yara-builtin",
-		"--trusted-keys", authorKeys, "--package-signature", sig, "--provenance", prov, "--signing-key", evk.File)
+		"--trusted-keys", authorKeys, "--package-signature", sig, "--provenance", prov, "--signing-key", evk.File,
+		"--verified-evaluation", veFile, "--evaluation-verifier-keys", veKeys)
 	var evEnv map[string]any
 	raw, _ := os.ReadFile(evFile)
 	if err := json.Unmarshal(raw, &evEnv); err != nil {
@@ -122,7 +138,7 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	pb, _ := base64.StdEncoding.DecodeString(evEnv["payload"].(string))
 	_ = json.Unmarshal(pb, &payload)
 	t.Logf("real skil evidence: subject=%s tree_digest=%s verdict=%s complete=%v", payload.Subject.Digest, payload.Subject.TreeDigest, payload.Scan.Verdict, payload.Complete)
-	if payload.Subject.Digest != pkgDigest || payload.Subject.TreeDigest == "" || payload.Scan.Verdict != "REVIEW" {
+	if payload.Subject.Digest != pkgDigest || payload.Subject.TreeDigest != treeDigest || payload.Scan.Verdict != "REVIEW" || !payload.Complete {
 		t.Fatalf("unexpected evidence: %+v", payload)
 	}
 
@@ -150,8 +166,9 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	apPEM := pubPEM(t, base64.StdEncoding.EncodeToString(apPub))
 	pol := map[string]any{
 		"schema_version": "1.0.0", "name": "e2e-skil", "environments": []string{"production"},
-		"assurance": map[string]any{"provider": "skil", "minimum_version": "0.1.0", "maximum_age": "168h", "require_complete": false,
-			"require_tree_digest": true, "review_requires_approval": true},
+		// every production invariant; REVIEW additionally needs a signed approval
+		"assurance":    withReviewApproval(productionAssurance("0.1.0")),
+		"evaluation":   productionEvaluationPolicy(),
 		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
 		"provenance":   map[string]any{"required": false},
@@ -159,7 +176,7 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
 			"executables": map[string]any{"echo": pinOf(t, "echo")}},
 	}
-	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}},
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}, vk.trusted()},
 		[]map[string]any{{"id": "alice", "algorithm": "ed25519", "public_key_pem": apPEM}})
 	polFile := filepath.Join(tmp, "policy.json")
 	pj, _ := json.Marshal(pol)
@@ -172,10 +189,11 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		t.Fatalf("keygen: %v\n%s", err, b)
 	}
 	const adminTok, runnerTok, authzTok = "admin-token-0123456789-abcdef", "runner-token-0123456789-abcdef", "authorizer-token-0123456789-abcdef"
+	_, keyArgs, keyEnv := productionGate(t, keyFile) // D8: decision and evaluation-authorizer keys in (loopback) Transit, --gate-id
 	addr := freeAddr(t)
 	gate := &skgateProc{t: t, bin: skgateBin, base: "http://" + addr,
-		args: append([]string{"serve", "--production", "--policy", polFile, "--decision-key-file", keyFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, trust.args()...),
-		env:  []string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}}
+		args: append(append([]string{"serve", "--production", "--policy", polFile, "--addr", addr, "--data-dir", filepath.Join(tmp, "data")}, keyArgs...), trust.args()...),
+		env:  append([]string{"SKGATE_API_TOKEN=" + adminTok, "SKGATE_RUNNER_TOKEN=" + runnerTok, "SKGATE_AUTHORIZER_TOKEN=" + authzTok}, keyEnv...)}
 	gate.start()
 	t.Cleanup(gate.stop)
 	call := func(tok, method, path string, body any) (int, []byte) {
@@ -201,9 +219,10 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		SignedDecision json.RawMessage `json:"signed_decision"`
 		Reasons        []struct{ Code string }
 	}
+	evidence := map[string]any{"subject_digest": pkgDigest, "security_evidence": evEnv, "verified_evaluation": ve}
 	evaluate := func(approvals ...any) decision {
 		req := map[string]any{"subject": map[string]any{"name": "safe-reviewer", "version": "1.0.0", "digest": pkgDigest}, "environment": "production",
-			"evidence": map[string]any{"subject_digest": pkgDigest, "security_evidence": evEnv}}
+			"evidence": evidence}
 		if len(approvals) > 0 {
 			req["approval_records"] = approvals
 		}
@@ -230,6 +249,13 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		return map[string]any{"payloadType": typ, "payload": base64.StdEncoding.EncodeToString(ap),
 			"signatures": []map[string]string{{"keyid": "alice", "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(apPriv, pae))}}}
 	}
+
+	// require_evaluation: the real evidence without the Verified Evaluation is no ALLOW, even with the approval below
+	delete(evidence, "verified_evaluation")
+	if d := evaluate(); d.Decision == "ALLOW" || !hasReason(d, "SKGATE-EVALUATION-MISSING") {
+		t.Fatalf("no verified evaluation: %s %v", d.Decision, d.Reasons)
+	}
+	evidence["verified_evaluation"] = ve
 
 	// S-19: REVIEW is not ALLOW ...
 	d := evaluate()
@@ -344,6 +370,12 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 			t.Fatalf("the refusal burnt the authorization, or the override does not work: %v %s %s", err, so, se)
 		}
 	}
+}
+
+// withReviewApproval adds review_requires_approval to an assurance block.
+func withReviewApproval(a map[string]any) map[string]any {
+	a["review_requires_approval"] = true
+	return a
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

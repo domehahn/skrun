@@ -1,0 +1,4 @@
+# Vendored conformance data (skillspec vectors, schemas, receipt examples) is pinned byte for byte, e.g. by sha256 in
+# internal/artifact/treedigest_conformance_test.go. Never convert its line endings: a Windows checkout with core.autocrlf=true would
+# otherwise rewrite LF to CRLF and change the bytes the pin covers.
+**/testdata/** -text

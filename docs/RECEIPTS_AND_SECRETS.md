@@ -45,6 +45,13 @@ is unchanged (new runtime fields are `json:"-"`). ADP does not verify skrun rece
 
 A Transit key rotation needs a restart of skrun (the version is pinned) and a new entry in every verifier's key set.
 
+**Owner-only files on every platform** (`internal/fsperm`). The receipt key file (production), the skvault lease and token files and the Transit
+token file must be owner-only. On Unix that is the mode: anything for group/other (`mode & 0o077`) is refused. Windows has no mode bits (Go maps
+only the read-only attribute onto them), so there the file's security descriptor is checked instead: it must be owned by, and its DACL may grant
+read, write, delete, `WRITE_DAC` or `WRITE_OWNER` only to, the current user, LocalSystem or BUILTIN\Administrators. A NULL DACL or an
+access-allowed ACE of a type the check does not parse is refused. The check is never skipped. The per-run private temp directory (and so the
+secret files of the non-bubblewrap backends) is 0700 on Unix and gets a protected owner-only DACL on Windows.
+
 ## In-flight re-check
 
 In production `--recheck-interval` must be between 100 ms and 5 min. `0` (which disabled the re-check) and longer intervals are refused before the

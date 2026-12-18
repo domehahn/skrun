@@ -17,7 +17,9 @@ The full review, covering skgate PR #5 and this PR together, is skgate's `docs/S
 
 | 10 | H | S-18: skil attested the sha256 of the package archive, skrun binds the digest of the unpacked directory: a real skil-evidenced package could never run. | **fixed** skgate carries the signed `subject.tree_digest` into the authorization (`artifact_digest` = tree digest, `package_digest` = archive digest); skrun binds the directory as before and, with `--package`, verifies that the archive has `package_digest` and that unpacking it yields the bound digest (`artifact.DigestArchive`, in memory, same member rules as skil). Consumption and status use the package digest (`AdmissionDigest`) because skgate keys revocation by it. Golden vector shared with skil (`internal/artifact/treedigest_golden_test.go`). Real end-to-end: `TestEndToEndRealSkilEvidence`. |
 
-What was not verified: Linux bubblewrap on a real Linux host (unchanged, no host available); that the real-evidence end-to-end test is run with an evaluation from a
-real agent runtime: skil has no CLI for one, the evidence is honestly `complete=false`, and the test policy sets `require_complete=false`
-(production policies must not). `TestEndToEndProductionExecution` still uses a fixture evidence (as before); `TestEndToEndRealSkilEvidence` builds
+What was not verified: Linux bubblewrap on a real Linux host (unchanged, no host available); that the end-to-end tests are run with an evaluation from a
+real agent runtime: both now satisfy skgate's production invariants (`require_evaluation`, `require_complete`, `require_tree_digest`, Transit keys via a
+loopback stub, `--gate-id`), but the skeval Verified Evaluation they present is a test vector signed by a test evaluation-verifier key (skgate's
+documented test pattern), not the output of a real skeval run with the ADP agent harness and an attested provider model. skil derives
+`complete=true` from it and skgate verifies it as it would a real one. `TestEndToEndProductionExecution` still uses a fixture evidence (as before); `TestEndToEndRealSkilEvidence` builds
 skil from `$SKIL_SRC` and runs the real `skil evidence emit` output through real skgate to a real `skrun exec --production`.

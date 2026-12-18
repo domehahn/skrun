@@ -11,10 +11,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/domehahn/skrun/internal/fsperm/fspermtest"
 )
 
 const digest = "sha256:0dc5d8a2fb332ca98a49a9d5ec09d1bf0c87a6e85a9c9ebac74e35ffdb6f45c8"
@@ -158,19 +159,17 @@ func TestLoadLeasesAndTokenFilePermissions(t *testing.T) {
 	if m, err := LoadLeases(f); err != nil || m["API_TOKEN"] != "skv_y" {
 		t.Fatalf("%v %v", m, err)
 	}
-	if goruntime.GOOS == "windows" {
-		t.Skip("file modes are not enforced on Windows")
-	}
-	_ = os.Chmod(f, 0o644)
+	fspermtest.ExposeToOthers(t, f) // mode 0644 on Unix, an Everyone-read ACE on Windows: refused on both
 	if _, err := LoadLeases(f); err == nil {
 		t.Fatal("a world-readable lease file was accepted")
 	}
 	tf := filepath.Join(d, "tok")
-	_ = os.WriteFile(tf, []byte("tok\n"), 0o640)
+	_ = os.WriteFile(tf, []byte("tok\n"), 0o600)
+	fspermtest.ExposeToOthers(t, tf)
 	if _, err := ReadTokenFile(tf); err == nil {
 		t.Fatal("a group-readable token file was accepted")
 	}
-	_ = os.Chmod(tf, 0o600)
+	fspermtest.MakeOwnerOnly(t, tf)
 	if tok, err := ReadTokenFile(tf); err != nil || tok != "tok" {
 		t.Fatalf("%q %v", tok, err)
 	}

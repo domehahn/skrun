@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -134,11 +135,19 @@ func TestTreeDigestConformance(t *testing.T) {
 				vec.Limits.apply(&lim)
 				got, err = DigestArchiveLimits(p, lim)
 			case "tree":
+				if why := unmetRequirement(vec.Requires); why != "" {
+					skipped++
+					t.Skipf("SKIPPED: this file system cannot hold the vector (%v): %s", vec.Requires, why)
+				}
 				root := filepath.Join(t.TempDir(), "tree")
 				if err := os.Mkdir(root, 0o755); err != nil {
 					t.Fatal(err)
 				}
 				for _, e := range vec.Tree {
+					if runtime.GOOS == "windows" && strings.ContainsAny(e.Path, `\:`) {
+						// '\' would silently become a directory separator and ':' an alternate data stream: the tree on disk would not be the vector's
+						t.Fatalf("vector path %q cannot be created faithfully on Windows and the vector declares no requirement for it", e.Path)
+					}
 					p := filepath.Join(root, filepath.FromSlash(e.Path))
 					_ = os.MkdirAll(filepath.Dir(p), 0o755)
 					var cerr error
@@ -190,6 +199,17 @@ func TestTreeDigestConformance(t *testing.T) {
 	t.Logf("tree-digest vectors (skillspec %s): %d run, %d skipped on %s", skillspecCommit[:7], ran, skipped, runtime.GOOS)
 }
 
+// unmetRequirement says why a vector's file-system requirement (§8 "requires") cannot hold on this platform, or "" when it may. Requirements
+// that depend on the file system rather than the OS (case sensitivity, normalization) are detected when creating the tree fails.
+func unmetRequirement(requires []string) string {
+	for _, r := range requires {
+		if r == "posix_fs" && runtime.GOOS == "windows" {
+			return "posix_fs: on Windows '\\' is a path separator, so an entry name containing a backslash cannot be created"
+		}
+	}
+	return ""
+}
+
 // §4.5/§5.3 refusals that have no vector of their own: a symlink as the root of a directory digest (a walker that walks nothing would otherwise
 // produce the zero-file digest), and an unsupported suffix.
 func TestTreeDigestSymlinkRootAndUnsupportedFormat(t *testing.T) {
@@ -214,15 +234,27 @@ func TestTreeDigestSymlinkRootAndUnsupportedFormat(t *testing.T) {
 	if _, err := DigestArchive(p); RefusalCode(err) != RefusalUnsupportedFormat {
 		t.Fatalf(".tar: %v", err)
 	}
-	// a drive-letter-like name below the top level is an ordinary name (the rule applies to the start of the path only)
-	sub := filepath.Join(d, "sub")
-	writeTree(t, sub, map[string]string{"SKILL.md": "x", "dir/c:name": "y"})
-	if _, err := DigestDirectory(sub); err != nil {
-		t.Fatalf("nested 'c:name': %v", err)
+	// The drive-letter rule applies to the start of the relative path only, on every OS: a top-level entry "c:name" is refused, the same name
+	// below the top level is ordinary. The name rule itself is checked on every platform; the on-disk case needs a file system that can hold it.
+	if err := checkDirEntryName("c:name", true); RefusalCode(err) != RefusalUnsafePath {
+		t.Fatalf("top-level drive letter entry name: %v", err)
 	}
-	top := filepath.Join(d, "top")
-	writeTree(t, top, map[string]string{"SKILL.md": "x", "c:name": "y"})
-	if _, err := DigestDirectory(top); RefusalCode(err) != RefusalUnsafePath {
-		t.Fatalf("top-level drive letter: %v", err)
+	if err := checkDirEntryName("c:name", false); err != nil {
+		t.Fatalf("nested 'c:name' entry name: %v", err)
 	}
+	t.Run("on-disk", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("SKIPPED: ':' is not a file-name character on Windows (\"c:name\" creates the alternate data stream \"name\" of a file \"c\"), so the tree cannot be built; the name rule is checked above")
+		}
+		sub := filepath.Join(d, "sub")
+		writeTree(t, sub, map[string]string{"SKILL.md": "x", "dir/c:name": "y"})
+		if _, err := DigestDirectory(sub); err != nil {
+			t.Fatalf("nested 'c:name': %v", err)
+		}
+		top := filepath.Join(d, "top")
+		writeTree(t, top, map[string]string{"SKILL.md": "x", "c:name": "y"})
+		if _, err := DigestDirectory(top); RefusalCode(err) != RefusalUnsafePath {
+			t.Fatalf("top-level drive letter: %v", err)
+		}
+	})
 }
