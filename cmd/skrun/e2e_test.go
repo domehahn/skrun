@@ -326,7 +326,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 			return nil
 		}
 		var m map[string]any
-		_ = json.Unmarshal(b, &m)
+		_ = json.Unmarshal(receiptPayload(b), &m) // v2: the DSSE payload
 		return m
 	}
 
@@ -459,10 +459,11 @@ func TestEndToEndProductionExecution(t *testing.T) {
 			t.Fatalf("run-5 ended without error after %s: %v\n%s\n%s", time.Since(started), err5, so5, se5)
 		}
 		rc5 := receiptOf("run-5", "attempt-00000000000000e1")
-		if rc5 == nil || !strings.Contains(fmt.Sprint(rc5["aborted"]), "revoked") {
+		// receipt v2: result ABORTED with abort_reason "revoked" and aborted_at (v1 carried the free-text "aborted" member)
+		if rc5 == nil || rc5["result"] != "ABORTED" || rc5["abort_reason"] != "revoked" || rc5["aborted_at"] == nil {
 			t.Fatalf("receipt of the aborted run: %v", rc5)
 		}
-		t.Logf("revoked mid-run: aborted after %s, receipt.aborted=%v", time.Since(started).Round(100*time.Millisecond), rc5["aborted"])
+		t.Logf("revoked mid-run: aborted after %s, receipt.abort_reason=%v aborted_at=%v", time.Since(started).Round(100*time.Millisecond), rc5["abort_reason"], rc5["aborted_at"])
 	} else if c, b := call(adminTok, "POST", "/api/v1/revocations", map[string]any{"digest": digest, "environment": "production", "reason": "e2e"}); c != 201 {
 		t.Fatalf("revoke: %d %s", c, b)
 	}

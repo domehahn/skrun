@@ -20,7 +20,9 @@ import (
 	"github.com/domehahn/skrun/internal/evaluation"
 	"github.com/domehahn/skrun/internal/gate"
 	"github.com/domehahn/skrun/internal/policy"
+	"github.com/domehahn/skrun/internal/receipt"
 	run "github.com/domehahn/skrun/internal/runtime"
+	"github.com/domehahn/skrun/internal/secret"
 )
 
 func execCmd(args []string) error {
@@ -40,7 +42,23 @@ func execCmd(args []string) error {
 	art := fs.String("artifact-dir", "", "artifact directory")
 	workspace := fs.String("workspace", ".", "workspace directory")
 	receiptPath := fs.String("receipt", "runtime-receipt.json", "receipt output")
-	signKeyFile := fs.String("sign-key-file", "", "path to file containing hex-encoded Ed25519 private key")
+	signKeyFile := fs.String("sign-key-file", "", "receipt signing key: file with a hex-encoded Ed25519 private key (production: mode 0600; SKRUN_SIGNING_KEY is refused there)")
+	transitAddr := fs.String("receipt-transit-addr", "", "production: sign receipts with an OpenBao/Vault Transit key at this address (https; http only to loopback) instead of a key file")
+	transitKey := fs.String("receipt-transit-key", "", "Transit key name of the receipt key (default skrun-receipt)")
+	transitMount := fs.String("receipt-transit-mount", "", "Transit mount (default transit)")
+	transitTokenFile := fs.String("receipt-transit-token-file", "", "file with the Transit token (default: env SKRUN_TRANSIT_TOKEN)")
+	transitCA := fs.String("receipt-transit-ca-file", "", "PEM CA bundle pinning the Transit service")
+	traceParent := fs.String("trace-parent", "", "W3C traceparent of the run recorded in the receipt (default: env TRACEPARENT, else a new trace)")
+	decisionFile := fs.String("decision", "", "production, optional: the skgate admission decision (evaluate response) the authorization derives from; verified (v1.1 when present) and bound to the authorization")
+	requireProdGate := fs.Bool("require-production-gate", false, "production: the --decision must be a Decision Contract v1.1 decision of a gate running with --production and a Transit-held key")
+	gateIDs := fs.String("gate-id", "", "production: comma-separated skgate gate ids accepted for --decision (v1.1 gate_id)")
+	vaultURL := fs.String("vault-url", "", "production: skvault base URL; allowed secrets are redeemed from skvault leases (never from SKRUN_SECRET_* env)")
+	vaultTokenFile := fs.String("vault-token-file", "", "file with the skvault runner token (default: env SKRUN_SKVAULT_TOKEN)")
+	vaultLeases := fs.String("vault-leases-file", "", "0600 JSON file {\"<SECRET>\": \"<lease token>\"} with this run's skvault leases")
+	vaultCA := fs.String("vault-ca-file", "", "PEM CA bundle pinning skvault")
+	vaultCert := fs.String("vault-cert-file", "", "client certificate for skvault mTLS")
+	vaultKey := fs.String("vault-key-file", "", "client key for skvault mTLS")
+	vaultDomain := fs.String("vault-domain", "", "egress domain the leases are bound to, if any")
 	skgateKeyFile := fs.String("skgate-key-file", "", "skgate decision public key: a hex Ed25519 public key, or a JSON key set with validity windows and revocation (rotation)")
 	captureOutput := fs.Bool("capture-output", false, "capture raw stdout/stderr in receipt (defaults to false in production)")
 	authzFile := fs.String("authorization", "", "production: the skgate execution authorization for this run (the admission decision alone is refused)")
@@ -48,7 +66,7 @@ func execCmd(args []string) error {
 	attemptID := fs.String("attempt-id", "", "production: idempotency key of this attempt (default: random). Re-use it to retry the SAME attempt after a lost response or restart; another attempt needs another use")
 	gateURL := fs.String("skgate-url", "", "production: skgate base URL; the authorization is consumed there before anything runs (https, or http to loopback)")
 	tokenFile := fs.String("skgate-token-file", "", "file with the skgate runner bearer token (default: env SKRUN_SKGATE_TOKEN)")
-	recheck := fs.Duration("recheck-interval", 30*time.Second, "production: re-check the decision at skgate this often while the run is in flight and abort it when it is revoked or cannot be confirmed (0 disables; the policy timeout still bounds the run)")
+	recheck := fs.Duration("recheck-interval", 30*time.Second, "production: re-check the decision at skgate this often while the run is in flight and abort it when it is revoked or cannot be confirmed (100ms..5m; 0 is refused in production)")
 	pkgFile := fs.String("package", "", "production: the package archive (.tgz/.zip) the artifact directory was unpacked from; skrun verifies that unpacking it reproduces the directory digest the authorization binds (and its package_digest)")
 	allowUnpinned := fs.Bool("allow-unpinned-executables", false, "production: run a command although the authorization pins no executable for it (the binary is then whatever PATH resolves to; refused by default)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
@@ -99,7 +117,12 @@ func execCmd(args []string) error {
 		authz   policy.AuthorizationPayloadV1
 		client  *gate.Client
 		attempt string
+		signer  receipt.Signer
+		tenant  string
+		trace   string
+		vault   *secret.SkvaultProvider
 	)
+	keyFlags := receiptKeyFlags{keyFile: *signKeyFile, transitAddr: *transitAddr, transitKey: *transitKey, transitMount: *transitMount, transitTokenFile: *transitTokenFile, ca: *transitCA}
 	if *prod {
 		if *pp != "" {
 			return errors.New("--policy is not accepted with --production: a production run needs a skgate execution authorization (--authorization)")
@@ -128,6 +151,26 @@ func execCmd(args []string) error {
 			token = strings.TrimSpace(string(tb))
 		}
 		client = &gate.Client{BaseURL: *gateURL, Token: token, Keys: ks}
+		// Everything that can refuse the run is checked BEFORE the authorization is consumed.
+		if err := checkRecheckInterval(*recheck); err != nil {
+			return err
+		}
+		if signer, err = loadReceiptSigner(keyFlags, true); err != nil {
+			return err
+		}
+		fmt.Printf("receipt key: %s (%s)\n", signer.KeyID(), signer.Custody())
+		if tenant, err = receiptTenant(authz); err != nil {
+			return err
+		}
+		if trace, err = resolveTraceParent(*traceParent); err != nil {
+			return err
+		}
+		if err := verifyOptionalDecision(decisionFlags{file: *decisionFile, requireProduction: *requireProdGate, gateIDs: *gateIDs}, ks, authz, time.Now()); err != nil {
+			return err
+		}
+		if vault, err = skvaultProvider(vaultFlags{url: *vaultURL, tokenFile: *vaultTokenFile, leasesFile: *vaultLeases, ca: *vaultCA, cert: *vaultCert, key: *vaultKey, domain: *vaultDomain}, pol, got, authz.RunID); err != nil {
+			return err
+		}
 		// A command the policy denies must not burn the authorization.
 		if !pol.AllowsCommand(filepath.Base(cmdArgs[0])) {
 			return fmt.Errorf("command %q is not among the authorized commands %v", filepath.Base(cmdArgs[0]), pol.AllowedCommands)
@@ -170,6 +213,9 @@ func execCmd(args []string) error {
 		if *authzFile != "" || *gateURL != "" {
 			return errors.New("--authorization and --skgate-url are only meaningful with --production")
 		}
+		if *transitAddr != "" || *decisionFile != "" || *requireProdGate || *gateIDs != "" || *vaultURL != "" || *vaultLeases != "" {
+			return errors.New("--receipt-transit-*, --decision, --require-production-gate, --gate-id and --vault-* are only meaningful with --production")
+		}
 		if *pp == "" {
 			return errors.New("--policy is required")
 		}
@@ -181,27 +227,48 @@ func execCmd(args []string) error {
 		return fmt.Errorf("artifact digest mismatch: policy=%s actual=%s", pol.ArtifactDigest, got)
 	}
 
+	// Development runs keep the v1 receipt (optionally signed with a key file or, for compatibility, SKRUN_SIGNING_KEY).
 	var privKey ed25519.PrivateKey
-	keyHex := ""
-	if *signKeyFile != "" {
-		b, err := os.ReadFile(*signKeyFile)
-		if err != nil {
-			return fmt.Errorf("failed to read --sign-key-file: %w", err)
+	if !*prod {
+		if privKey, err = signerPrivateKey(keyFlags); err != nil {
+			return err
 		}
-		keyHex = strings.TrimSpace(string(b))
-	} else if envKey := os.Getenv("SKRUN_SIGNING_KEY"); envKey != "" {
-		keyHex = strings.TrimSpace(envKey)
 	}
-	if keyHex != "" {
-		keyBytes, err := hex.DecodeString(keyHex)
-		if err != nil || len(keyBytes) != ed25519.PrivateKeySize {
-			return errors.New("invalid signing key: must be hex-encoded Ed25519 private key (64 bytes)")
+
+	// Secrets: production redeems the skvault leases (after the consume, bound to the computed tree digest and run); development reads the ambient
+	// SKRUN_SECRET_<name> variables. Either way they reach the sandbox only as files.
+	var secrets map[string]string
+	if *prod {
+		if vault != nil {
+			sctx, sc := context.WithTimeout(context.Background(), 30*time.Second)
+			secrets, err = secret.Resolve(sctx, vault, pol.AllowedSecrets)
+			sc()
+			if err != nil {
+				// The use is spent; nothing runs. The refusal is still recorded in a signed receipt.
+				now := time.Now().UTC()
+				rc := receipt.Receipt{ExecutionID: hex.EncodeToString(randomBytes(12)), PolicyDigest: pol.Digest(), StartedAt: now, FinishedAt: now, Result: "FAILED", ExitCode: -1,
+					DeniedActions: []receipt.DeniedAction{{Type: "secret", Value: "skvault", Reason: "a secret lease could not be redeemed"}}}
+				if b, werr := writeV2Receipt(*receiptPath, rc, v2Binding(authz, attempt, tenant, trace), signer); werr == nil {
+					completeAtGate(client, authz, attempt, receipt.ResultDenied, b)
+				}
+				return fmt.Errorf("secrets: %w", err)
+			}
 		}
-		privKey = ed25519.PrivateKey(keyBytes)
+	} else {
+		secrets = map[string]string{}
+		for _, name := range pol.AllowedSecrets {
+			if v, err := (secret.EnvSecretProvider{}).GetSecret(context.Background(), name); err == nil {
+				secrets[name] = v
+			}
+		}
 	}
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
+	if *prod {
+		stop := cancelOnSignal(ctx, cancel)
+		defer stop()
+	}
 	monitorDone := make(chan struct{})
 	if *prod && *recheck > 0 {
 		go func() {
@@ -226,6 +293,7 @@ func execCmd(args []string) error {
 		CaptureOutput: *captureOutput,
 		SignKey:       privKey,
 		Context:       ctx,
+		Secrets:       secrets,
 	}
 	if *prod {
 		req.Pin, req.AllowUnpinned = execPin, *allowUnpinned
@@ -234,23 +302,46 @@ func execCmd(args []string) error {
 	rc, runErr := run.Execute(req)
 	cancel(nil)
 	<-monitorDone
+	if *prod {
+		// Production emits receipt v2 only: a DSSE envelope signed by the receipt key. Nothing unsigned is written.
+		b, err := writeV2Receipt(*receiptPath, rc, v2Binding(authz, attempt, tenant, trace), signer)
+		if err != nil {
+			return fmt.Errorf("receipt not written: %w (run result: %s)", err, rc.Result)
+		}
+		fmt.Printf("receipt: %s\n", *receiptPath)
+		// Post-run record at skgate: audit evidence that the consumed attempt finished and what it produced. The use was spent at Consume, so a
+		// failure here is reported but does not change the outcome of the run.
+		completeAtGate(client, authz, attempt, receipt.ToV2(rc, v2Binding(authz, attempt, tenant, trace)).Result, b)
+		return runErr
+	}
 	b, _ := json.MarshalIndent(rc, "", "  ")
 	b = append(b, '\n')
 	if err := os.WriteFile(*receiptPath, b, 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("receipt: %s\n", *receiptPath)
-	if *prod {
-		// Post-run record at skgate: audit evidence that the consumed attempt finished and what it produced. The use was spent at Consume, so a
-		// failure here is reported but does not change the outcome of the run.
-		sum := sha256.Sum256(b)
-		cctx, cc := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := client.Complete(cctx, authz.AuthorizationID, attempt, rc.Result, "sha256:"+hex.EncodeToString(sum[:])); err != nil {
-			fmt.Fprintln(os.Stderr, "warning: receipt not recorded at skgate:", err)
-		}
-		cc()
-	}
 	return runErr
+}
+
+func v2Binding(a policy.AuthorizationPayloadV1, attempt, tenant, trace string) receipt.V2Binding {
+	host, _ := os.Hostname()
+	return receipt.V2Binding{PackageDigest: a.AdmissionDigest(), TreeDigest: a.ArtifactDigest, DecisionID: a.DecisionID, AuthorizationID: a.AuthorizationID,
+		RunID: a.RunID, AttemptID: attempt, Environment: a.Environment, Tenant: tenant, TraceParent: trace, BinaryVersion: "skrun " + Version, HostID: host}
+}
+
+func completeAtGate(client *gate.Client, a policy.AuthorizationPayloadV1, attempt, result string, receiptBytes []byte) {
+	sum := sha256.Sum256(receiptBytes)
+	cctx, cc := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cc()
+	if err := client.Complete(cctx, a.AuthorizationID, attempt, result, "sha256:"+hex.EncodeToString(sum[:])); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: receipt not recorded at skgate:", err)
+	}
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
 }
 
 // verifyPackageArchive checks an execution authorization's package binding (see verifyArchive).

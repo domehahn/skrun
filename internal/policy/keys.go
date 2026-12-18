@@ -190,3 +190,20 @@ func DigestOf(b []byte) string {
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
+
+// KeyEntry is the exported view of one trusted key (for verifiers outside this package, such as receipt verification).
+type KeyEntry struct {
+	KeyID               string
+	Public              ed25519.PublicKey
+	NotBefore, NotAfter time.Time
+	Revoked             bool
+}
+
+// Entries lists the keys of the set.
+func (ks KeySet) Entries() []KeyEntry {
+	out := make([]KeyEntry, 0, len(ks.keys))
+	for _, k := range ks.keys {
+		out = append(out, KeyEntry{KeyID: k.KeyID, Public: k.pub, NotBefore: k.notBefore, NotAfter: k.notAfter, Revoked: k.Revoked})
+	}
+	return out
+}

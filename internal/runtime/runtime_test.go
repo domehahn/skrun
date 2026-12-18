@@ -9,7 +9,7 @@ import (
 )
 
 func p(artDir string) policy.Policy {
-	d, _ := artifact.DigestDirectory(artDir)
+	d, _ := artifact.DigestDirectory(withSkill(artDir))
 	return policy.Policy{SchemaVersion: "1.0.0", ArtifactDigest: d, AllowedCommands: []string{"echo"}, TimeoutSeconds: 5, MaxOutputBytes: 8}
 }
 func TestDeniedCommand(t *testing.T) {

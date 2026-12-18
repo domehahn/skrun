@@ -11,8 +11,16 @@ import (
 	"github.com/domehahn/skrun/internal/policy"
 )
 
+// withSkill gives an artifact directory its SKILL.md: an empty tree has no tree digest (skillspec docs/tree-digest.md §4.5).
+func withSkill(artDir string) string {
+	if _, err := os.Stat(filepath.Join(artDir, "SKILL.md")); err != nil {
+		_ = os.WriteFile(filepath.Join(artDir, "SKILL.md"), []byte("# test skill\n"), 0o600)
+	}
+	return artDir
+}
+
 func defaultTestPolicy(artDir string) policy.Policy {
-	d, _ := artifact.DigestDirectory(artDir)
+	d, _ := artifact.DigestDirectory(withSkill(artDir))
 	return policy.Policy{
 		SchemaVersion:   "1.0.0",
 		ArtifactDigest:  d,
@@ -65,10 +73,8 @@ func TestBreakout_AmbientSecretIsolation(t *testing.T) {
 	pol := defaultTestPolicy(artDir)
 	pol.AllowedSecrets = []string{"MY_ALLOWED_SECRET"}
 
-	os.Setenv("SENSITIVE_API_KEY", "super-secret-12345")
-	os.Setenv("SKRUN_SECRET_MY_ALLOWED_SECRET", "allowed-val-999")
-	defer os.Unsetenv("SENSITIVE_API_KEY")
-	defer os.Unsetenv("SKRUN_SECRET_MY_ALLOWED_SECRET")
+	t.Setenv("SENSITIVE_API_KEY", "super-secret-12345")
+	t.Setenv("SKRUN_SECRET_MY_ALLOWED_SECRET", "allowed-val-999")
 
 	env := filteredEnv(pol)
 	envMap := make(map[string]string)
@@ -83,8 +89,12 @@ func TestBreakout_AmbientSecretIsolation(t *testing.T) {
 		t.Fatal("ambient SENSITIVE_API_KEY leaked into sandbox environment!")
 	}
 
-	if val, found := envMap["MY_ALLOWED_SECRET"]; !found || val != "allowed-val-999" {
-		t.Fatalf("allowed secret missing or incorrect: got %v", val)
+	// WP4: the runtime never reads ambient SKRUN_SECRET_* and never puts a secret VALUE into the environment. Allowed secrets reach the sandbox
+	// as files (Request.Secrets, see secret_delivery_test.go); this assertion used to require the value in the environment.
+	for k, v := range envMap {
+		if v == "allowed-val-999" || k == "MY_ALLOWED_SECRET" {
+			t.Fatalf("a secret value leaked into the sandbox environment: %s", k)
+		}
 	}
 }
 

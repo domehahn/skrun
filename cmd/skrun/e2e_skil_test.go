@@ -320,7 +320,7 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	so, se, err := skrun(art, "run-skil-1", "attempt-skil-0000000003", "--package", pkg)
 	if sandbox {
 		rc, _ := os.ReadFile(filepath.Join(tmp, "receipt-attempt-skil-0000000003.json"))
-		if err != nil || !strings.Contains(string(rc), `"result": "SUCCESS"`) {
+		if err != nil || !strings.Contains(string(receiptPayload(rc)), `"result":"SUCCESS"`) {
 			t.Fatalf("S-18: a real skil-evidenced package did not run in skrun: err=%v\n%s\n%s\n%s", err, so, se, rc)
 		}
 		t.Logf("real skil evidence ran in skrun --production: %s", strings.TrimSpace(so))

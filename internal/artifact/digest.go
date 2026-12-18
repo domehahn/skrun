@@ -1,77 +1,101 @@
 package artifact
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
-// DigestDirectory computes a deterministic digest over relative file paths and bytes.
-// Symlinks and non-regular files are rejected so the digest cannot hide traversal or device semantics.
+// DigestDirectory computes the tree digest (skillspec docs/tree-digest.md §5.3) of an unpacked directory. The root must be a real directory
+// (not a symlink); every entry is examined with lstat; a symlink, device, FIFO or socket anywhere refuses the tree, as do names that are not
+// valid UTF-8, contain a control character or a backslash, start with a drive letter, or collide (§4.4); an empty tree is refused (§4.5).
+// The packaging-root rule of archives does not apply. Files are opened with O_NOFOLLOW and re-checked with fstat.
 func DigestDirectory(root string) (string, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
 	}
-	var files []string
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	st, err := os.Lstat(root)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", refuse(RefusalNonRegular, "the tree root %s is not a directory (a symlink root is refused)", root)
+	}
+	lim := DefaultLimits()
+	lim.MaxFileBytes, lim.MaxTotalBytes, lim.MaxEntries = 1<<62, 1<<62, int(^uint(0)>>1) // limits are archive policy; a directory is digested whole
+	b := newTreeBuilder(lim)
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if path == root {
+		if p == root {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink rejected: %s", path)
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("non-regular file rejected: %s", path)
-		}
-		rel, err := filepath.Rel(root, path)
+		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if strings.HasPrefix(rel, "../") || rel == ".." {
+		if rel == ".." || strings.HasPrefix(rel, "../") {
 			return fmt.Errorf("path escaped artifact root: %s", rel)
 		}
-		files = append(files, rel)
+		if err := checkDirEntryName(d.Name(), !strings.Contains(rel, "/")); err != nil {
+			return err
+		}
+		switch t := d.Type(); {
+		case t&fs.ModeSymlink != 0:
+			return refuse(RefusalNonRegular, "symlink rejected: %s", rel)
+		case t.IsDir():
+			return b.addDir(rel + "/")
+		case !t.IsRegular():
+			return refuse(RefusalNonRegular, "non-regular file rejected: %s", rel)
+		}
+		cleaned, err := b.addFile(rel, 0)
+		if err != nil {
+			return err
+		}
+		if cleaned != rel {
+			return refuse(RefusalUnsafePath, "unexpected name %q", rel)
+		}
+		b.files = append(b.files, treeFile{path: rel, src: p})
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	sort.Strings(files)
-	h := sha256.New()
-	for _, rel := range files {
-		_, _ = io.WriteString(h, "path\x00"+rel+"\x00")
-		f, err := os.Open(filepath.Join(root, filepath.FromSlash(rel)))
-		if err != nil {
-			return "", err
-		}
-		if _, err := io.Copy(h, f); err != nil {
-			_ = f.Close()
-			return "", err
-		}
-		if err := f.Close(); err != nil {
-			return "", err
-		}
-		_, _ = io.WriteString(h, "\x00end\x00")
+	files, err := b.finish(false)
+	if err != nil {
+		return "", err
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	return frame(files, func(f treeFile) (io.ReadCloser, error) {
+		fh, err := openNoFollow(f.src)
+		if err != nil {
+			return nil, refuse(RefusalNonRegular, "open %s: %v", f.path, err)
+		}
+		if fi, err := fh.Stat(); err != nil || !fi.Mode().IsRegular() {
+			_ = fh.Close()
+			return nil, refuse(RefusalNonRegular, "%s is no longer a regular file", f.path)
+		}
+		return fh, nil
+	})
+}
+
+// checkDirEntryName applies the §4.2/§4.3 name rules to one directory entry name (it cannot contain '/'). The drive-letter rule applies to the
+// start of the relative path only, i.e. to top-level entries.
+func checkDirEntryName(name string, top bool) error {
+	if name == "" || name == "." || name == ".." {
+		return refuse(RefusalUnsafePath, "invalid entry name %q", name)
+	}
+	if !top {
+		name = "x/" + name
+	}
+	_, err := cleanName(name, false)
+	return err
 }
 
 func ValidateSHA256(v string) error {
@@ -94,6 +118,12 @@ func MaterializeSnapshot(sourceDir string) (string, string, func(), error) {
 	absSource, err := filepath.Abs(sourceDir)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("snapshot abs path: %w", err)
+	}
+
+	if st, err := os.Lstat(absSource); err != nil {
+		return "", "", nil, fmt.Errorf("snapshot source: %w", err)
+	} else if !st.IsDir() {
+		return "", "", nil, refuse(RefusalNonRegular, "the artifact directory %s is not a directory (a symlink root is refused)", absSource)
 	}
 
 	snapshotDir, err := os.MkdirTemp("", "skrun-snapshot-*")

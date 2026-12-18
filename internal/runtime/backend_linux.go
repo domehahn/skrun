@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -24,13 +25,42 @@ func secureBackend() (Backend, error) {
 	return bubblewrapBackend{path: p}, nil
 }
 func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr io.Writer) error {
-	artifact, err := cleanAbs(req.ArtifactDir)
+	cmd, feed, err := b.command(ctx, req)
 	if err != nil {
 		return err
 	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err = cmd.Start(); err != nil {
+		feed(false)
+		return err
+	}
+	feed(true)
+	var sampler *pidSampler
+	if req.Usage != nil {
+		sampler = startPIDSampler(cmd.Process.Pid)
+	}
+	err = cmd.Wait()
+	req.Usage.record(cmd.ProcessState)
+	if sampler != nil {
+		req.Usage.PeakPIDs = sampler.Stop()
+	}
+	return err
+}
+
+// command builds the bubblewrap invocation. Secrets are handed over through pipes: each value is written into a pipe whose read end bwrap gets
+// as an inherited fd (--file FD /run/secrets/NAME copies it into the sandbox's tmpfs, mode 0400). The values never appear in bwrap's argv
+// (world-readable in /proc/<pid>/cmdline) nor in any environment; the sandboxed process finds them through <NAME>_FILE. feed(started) writes the
+// values after the start (or just closes the pipes when the start failed) and closes the parent's read ends.
+func (b bubblewrapBackend) command(ctx context.Context, req Request) (*exec.Cmd, func(bool), error) {
+	noop := func(bool) {}
+	artifact, err := cleanAbs(req.ArtifactDir)
+	if err != nil {
+		return nil, noop, err
+	}
 	workspace, err := cleanAbs(req.Workspace)
 	if err != nil {
-		return err
+		return nil, noop, err
 	}
 	args := []string{"--die-with-parent", "--new-session", "--unshare-all", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/workspace", "--dir", "/artifact"}
 	for _, p := range []string{"/usr", "/bin", "/lib", "/lib64", "/usr/local"} {
@@ -60,24 +90,48 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	if len(limitArgs) > 0 {
 		var err error
 		if prlimit, err = exec.LookPath("prlimit"); err != nil {
-			return fmt.Errorf("resource limits are requested but prlimit (util-linux) is not installed: refusing to run without them: %w", err)
+			return nil, noop, fmt.Errorf("resource limits are requested but prlimit (util-linux) is not installed: refusing to run without them: %w", err)
 		}
 		if prlimit, err = filepath.EvalSymlinks(prlimit); err != nil {
-			return err
+			return nil, noop, err
 		}
 		if !underAny(prlimit, []string{"/usr", "/bin", "/lib", "/lib64"}) {
 			args = append(args, "--ro-bind", prlimit, prlimit)
 		}
 	}
+	var (
+		readEnds, writeEnds []*os.File
+		values              []string
+	)
+	closeAll := func() {
+		for _, f := range append(readEnds, writeEnds...) {
+			_ = f.Close()
+		}
+	}
+	if len(req.Secrets) > 0 {
+		args = append(args, "--tmpfs", SecretsDir)
+		for i, name := range sortedKeys(req.Secrets) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				closeAll()
+				return nil, noop, err
+			}
+			readEnds, writeEnds, values = append(readEnds, r), append(writeEnds, w), append(values, req.Secrets[name])
+			// ExtraFiles[i] is fd 3+i in bwrap
+			args = append(args, "--perms", "0400", "--file", strconv.Itoa(3+i), SecretsDir+"/"+name)
+		}
+	}
 	args = append(args, "--chdir", "/workspace", "--clearenv", "--setenv", "PATH", os.Getenv("PATH"), "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8")
-	for _, name := range req.Policy.AllowedSecrets {
-		if v, ok := os.LookupEnv("SKRUN_SECRET_" + name); ok {
-			args = append(args, "--setenv", name, v)
+	if len(req.Secrets) > 0 {
+		args = append(args, "--setenv", "SKRUN_SECRETS_DIR", SecretsDir)
+		for _, name := range sortedKeys(req.Secrets) {
+			args = append(args, "--setenv", name+"_FILE", SecretsDir+"/"+name) // a path, never the value
 		}
 	}
 	// Command identity was resolved before entering the sandbox and the containing system trees are read-only.
 	if !filepath.IsAbs(req.Command) {
-		return fmt.Errorf("resolved command must be absolute")
+		closeAll()
+		return nil, noop, fmt.Errorf("resolved command must be absolute")
 	}
 	args = append(args, "--")
 	if prlimit != "" {
@@ -88,22 +142,24 @@ func (b bubblewrapBackend) Run(ctx context.Context, req Request, stdout, stderr 
 	args = append(args, req.Command)
 	args = append(args, req.Args...)
 	cmd := exec.CommandContext(ctx, b.path, args...)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	if err = cmd.Start(); err != nil {
-		return err
+	cmd.ExtraFiles = readEnds
+	feed := func(started bool) {
+		for _, r := range readEnds {
+			_ = r.Close() // bwrap holds its own copy
+		}
+		for i, w := range writeEnds {
+			if started {
+				go func(w *os.File, v string) {
+					_, _ = io.WriteString(w, v)
+					_ = w.Close()
+				}(w, values[i])
+			} else {
+				_ = w.Close()
+			}
+		}
 	}
-	var sampler *pidSampler
-	if req.Usage != nil {
-		sampler = startPIDSampler(cmd.Process.Pid)
-	}
-	err = cmd.Wait()
-	req.Usage.record(cmd.ProcessState)
-	if sampler != nil {
-		req.Usage.PeakPIDs = sampler.Stop()
-	}
-	return err
+	return cmd, feed, nil
 }
 
 // underAny reports whether p is inside one of the trees.

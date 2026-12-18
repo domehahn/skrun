@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -360,5 +361,21 @@ func TestMonitorDisabledDoesNothing(t *testing.T) {
 	Monitor(ctx, 0, 3, func(context.Context) (StatusResult, error) { t.Fatal("checked"); return StatusResult{}, nil }, cancel)
 	if context.Cause(ctx) != nil {
 		t.Fatal("cancelled")
+	}
+}
+
+// WP4: the abort cause carries the receipt-v2 abort_reason vocabulary and the time of the abort.
+func TestMonitorAbortReasons(t *testing.T) {
+	for status, want := range map[string]string{"revoked": "revoked", "quarantined": "quarantined", "not-allow": "recheck_failed", "unknown": "recheck_failed"} {
+		cause := runMonitor(func(context.Context) (StatusResult, error) { return StatusResult{Status: status}, nil }, 3, 2*time.Second)
+		var ae *AbortError
+		if !errors.As(cause, &ae) || ae.Reason != want || ae.At.IsZero() {
+			t.Errorf("%s: cause %v", status, cause)
+		}
+	}
+	cause := runMonitor(func(context.Context) (StatusResult, error) { return StatusResult{}, errors.New("unreachable") }, 2, 2*time.Second)
+	var ae *AbortError
+	if !errors.As(cause, &ae) || ae.Reason != "recheck_unavailable" {
+		t.Errorf("unavailable: %v", cause)
 	}
 }

@@ -5,7 +5,7 @@
 - immutable artifact digest before execution
 - symlink/non-regular-file rejection in artifact hashing
 - command basename allowlist
-- explicit secret injection namespace (`SKRUN_SECRET_*`)
+- explicit secret delivery as files (`<NAME>_FILE`), never argv or environment values; production secrets only from skvault leases (development: `SKRUN_SECRET_*`)
 - no ambient environment inheritance
 - bounded captured output
 - execution timeout

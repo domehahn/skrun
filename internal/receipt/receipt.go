@@ -84,6 +84,12 @@ type Receipt struct {
 	ObservedWrites                []ObservedWrite `json:"observed_writes,omitempty"`
 	Signature                     string          `json:"signature,omitempty"`
 	SignatureAlgorithm            string          `json:"signature_algorithm,omitempty"`
+
+	// Not part of the v1 JSON (sktrace pins the v1 member set): what receipt v2 needs from the runtime. AbortedAt/AbortReason say when and why
+	// the run was stopped from outside; Started is set once the sandboxed process was started (a receipt of a run that never started is DENIED).
+	AbortedAt   time.Time `json:"-"`
+	AbortReason string    `json:"-"`
+	Started     bool      `json:"-"`
 }
 
 func GenerateKeyPair() (ed25519.PublicKey, ed25519.PrivateKey, error) {

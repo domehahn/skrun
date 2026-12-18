@@ -88,21 +88,47 @@ func policyCmd(args []string) error {
 }
 func receiptCmd(args []string) error {
 	if len(args) == 0 || args[0] != "verify" {
-		return errors.New("usage: skrun receipt verify --receipt <file> --key <hex_pubkey>")
+		return errors.New("usage: skrun receipt verify --receipt <file> (--key <hex_pubkey> | --key-file <key or key set>)")
 	}
 	fs := flag.NewFlagSet("receipt verify", flag.ContinueOnError)
-	rcPath := fs.String("receipt", "", "receipt file to verify")
-	pubKeyHex := fs.String("key", "", "Ed25519 public key in hex format")
+	rcPath := fs.String("receipt", "", "receipt file to verify (v2 DSSE envelope; v1 JSON is still accepted for one release)")
+	pubKeyHex := fs.String("key", "", "receipt-signer Ed25519 public key in hex")
+	keyFile := fs.String("key-file", "", "receipt-signer key: hex public key or JSON key set {\"keys\":[{key_id, public_key_hex, not_before, not_after, revoked}]} (v2 only)")
 	mode := fs.String("mode", "production", "receipt mode to accept: production (a receipt with no mode member, also development runs) or evaluation (mode \"evaluation\", from exec --evaluation)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *rcPath == "" || *pubKeyHex == "" {
-		return errors.New("--receipt and --key are required")
+	if *rcPath == "" || (*pubKeyHex == "" && *keyFile == "") {
+		return errors.New("--receipt and --key (or --key-file) are required")
+	}
+	if *mode != "production" && *mode != "evaluation" {
+		return errors.New("--mode must be production or evaluation")
 	}
 	b, err := os.ReadFile(*rcPath)
 	if err != nil {
 		return err
+	}
+	if receipt.IsEnvelope(b) {
+		keys, err := trustedReceiptKeys(*pubKeyHex, *keyFile)
+		if err != nil {
+			return err
+		}
+		r, err := receipt.VerifyV2(b, keys)
+		if err != nil {
+			return fmt.Errorf("receipt verification failed: %w", err)
+		}
+		switch {
+		case *mode == "production" && r.Mode != "":
+			return fmt.Errorf("this is a %q mode receipt, not the receipt of a production execution (use --mode evaluation to verify it as an evaluation receipt)", r.Mode)
+		case *mode == "evaluation" && r.Mode != receipt.ModeEvaluation:
+			return errors.New("this receipt is not an evaluation receipt")
+		}
+		fmt.Printf("receipt v2 signature valid: execution_id=%s key_id=%s result=%s decision_id=%s authorization_id=%s environment=%s tenant=%s package_digest=%s tree_digest=%s\n",
+			r.ExecutionID, r.KeyID, r.Result, r.DecisionID, r.AuthorizationID, r.Environment, r.Tenant, r.PackageDigest, r.TreeDigest)
+		return nil
+	}
+	if *keyFile != "" {
+		return errors.New("a v1 receipt is verified with --key only")
 	}
 	var rc receipt.Receipt
 	if err := json.Unmarshal(b, &rc); err != nil {
@@ -113,8 +139,6 @@ func receiptCmd(args []string) error {
 		return errors.New("invalid Ed25519 public key hex string")
 	}
 	switch {
-	case *mode != "production" && *mode != "evaluation":
-		return errors.New("--mode must be production or evaluation")
 	case *mode == "production" && rc.Mode != "":
 		return fmt.Errorf("this is a %q mode receipt, not the receipt of a production execution (use --mode evaluation to verify it as an evaluation receipt)", rc.Mode)
 	case *mode == "evaluation" && rc.Mode != receipt.ModeEvaluation:
@@ -123,6 +147,7 @@ func receiptCmd(args []string) error {
 	if err := rc.Verify(ed25519.PublicKey(pubBytes)); err != nil {
 		return fmt.Errorf("receipt verification failed: %w", err)
 	}
+	fmt.Fprintln(os.Stderr, "note: this is a v1 receipt (raw Ed25519 over the struct, no key id); v1 verification is deprecated and kept for one release. Production runs emit v2.")
 	fmt.Printf("receipt signature valid: execution_id=%s\n", rc.ExecutionID)
 	return nil
 }

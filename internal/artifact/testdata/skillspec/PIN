@@ -1,0 +1,5 @@
+source:  github.com/domehahn/skillspec vectors/tree-digest.json
+commit:  6713047 (branch claude/project-thread-pkcvpa, "feat(contracts): normative tree digest, shared vectors, ...")
+spec:    docs/tree-digest.md, spec_version 1
+sha256:  see TestTreeDigestVectorsPinned (treedigest_conformance_test.go)
+Do not edit the vector file. Re-copy it from skillspec and update the commit and digest here and in the test.
