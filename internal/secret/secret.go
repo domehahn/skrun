@@ -11,6 +11,8 @@ type Provider interface {
 	GetSecret(ctx context.Context, name string) (string, error)
 }
 
+// EnvSecretProvider reads ambient SKRUN_SECRET_<name> host variables. Development only: `skrun exec --production` never uses it (secrets in
+// production come from skvault leases, SkvaultProvider).
 type EnvSecretProvider struct{}
 
 func (EnvSecretProvider) GetSecret(ctx context.Context, name string) (string, error) {

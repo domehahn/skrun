@@ -34,10 +34,13 @@ type DecisionEnvelopeV1 struct {
 
 // DecisionPayloadV1 is the signed content. Policy is the runtime policy skrun enforces.
 type DecisionPayloadV1 struct {
-	SchemaVersion  string `json:"schema_version"`
-	DecisionID     string `json:"decision_id"`
-	Decision       string `json:"decision"`
-	Environment    string `json:"environment"`
+	SchemaVersion string `json:"schema_version"`
+	DecisionID    string `json:"decision_id"`
+	Decision      string `json:"decision"`
+	Environment   string `json:"environment"`
+	// Tenant is optional in skgate's decision (asserted by the authenticated requester). skgate signs it when set; without this member a decision
+	// with a tenant was refused as carrying an unknown member.
+	Tenant         string `json:"tenant,omitempty"`
 	Audience       string `json:"audience"`
 	ArtifactDigest string `json:"artifact_digest"`
 	// PackageDigest is the archive digest when ArtifactDigest is the tree digest of its unpacked contents (skil subject.tree_digest).
@@ -148,48 +151,56 @@ func VerifyDecisionV1(data []byte, ks KeySet, expectedEnvironment, artifactDiges
 	if p.SchemaVersion != DecisionSchemaV1 {
 		return zero, fmt.Errorf("unsupported decision schema_version %q", p.SchemaVersion)
 	}
+	if err := checkDecisionPayload(p, key, expectedEnvironment, artifactDigest, now); err != nil {
+		return zero, err
+	}
+	return p, nil
+}
+
+// checkDecisionPayload is every check of an authentic decision payload except its schema_version (shared by v1 and v1.1).
+func checkDecisionPayload(p DecisionPayloadV1, key TrustedKey, expectedEnvironment, artifactDigest string, now time.Time) error {
 	if p.Decision != "ALLOW" {
-		return zero, fmt.Errorf("skgate decision is %q, want ALLOW", p.Decision)
+		return fmt.Errorf("skgate decision is %q, want ALLOW", p.Decision)
 	}
 	if p.Audience != DecisionAudience {
-		return zero, fmt.Errorf("decision is for audience %q, not %q", p.Audience, DecisionAudience)
+		return fmt.Errorf("decision is for audience %q, not %q", p.Audience, DecisionAudience)
 	}
 	if p.DecisionID == "" {
-		return zero, errors.New("decision has no decision_id")
+		return errors.New("decision has no decision_id")
 	}
 	if p.KeyID != "" && p.KeyID != key.KeyID {
-		return zero, errors.New("decision names another signing key")
+		return errors.New("decision names another signing key")
 	}
 	if p.Environment != expectedEnvironment {
-		return zero, fmt.Errorf("decision is for environment %q, this runtime serves %q", p.Environment, expectedEnvironment)
+		return fmt.Errorf("decision is for environment %q, this runtime serves %q", p.Environment, expectedEnvironment)
 	}
 	iss, err := time.Parse(time.RFC3339, p.IssuedAt)
 	if err != nil {
-		return zero, errors.New("decision issued_at is not RFC 3339")
+		return errors.New("decision issued_at is not RFC 3339")
 	}
 	exp, err := time.Parse(time.RFC3339, p.ExpiresAt)
 	if err != nil {
-		return zero, errors.New("decision expires_at is not RFC 3339")
+		return errors.New("decision expires_at is not RFC 3339")
 	}
 	if iss.After(now.Add(decisionSkew)) {
-		return zero, errors.New("decision is issued in the future")
+		return errors.New("decision is issued in the future")
 	}
 	if !now.Before(exp) {
-		return zero, errors.New("skgate decision has expired")
+		return errors.New("skgate decision has expired")
 	}
 	if !exp.After(iss) || exp.Sub(now) > maxDecisionLifetime {
-		return zero, errors.New("skgate decision claims an implausible lifetime")
+		return errors.New("skgate decision claims an implausible lifetime")
 	}
 	if p.ArtifactDigest != p.Policy.ArtifactDigest {
-		return zero, errors.New("decision artifact_digest differs from its runtime_policy.artifact_digest")
+		return errors.New("decision artifact_digest differs from its runtime_policy.artifact_digest")
 	}
 	if p.ArtifactDigest != artifactDigest {
-		return zero, fmt.Errorf("decision is for artifact %s, the directory to run is %s", p.ArtifactDigest, artifactDigest)
+		return fmt.Errorf("decision is for artifact %s, the directory to run is %s", p.ArtifactDigest, artifactDigest)
 	}
 	if err := p.Policy.Validate(); err != nil {
-		return zero, fmt.Errorf("decision runtime_policy: %w", err)
+		return fmt.Errorf("decision runtime_policy: %w", err)
 	}
-	return p, nil
+	return nil
 }
 
 // rejectDuplicateMembers refuses a JSON object with two members of the same name (parsers disagree on which one wins).

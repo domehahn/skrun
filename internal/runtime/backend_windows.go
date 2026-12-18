@@ -29,6 +29,11 @@ func (w windowsSandboxBackend) Run(ctx context.Context, req Request, stdout, std
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = filteredEnv(req.Policy)
+	senv, err := writeSecretFiles(req)
+	if err != nil {
+		return err
+	}
+	cmd.Env = append(cmd.Env, senv...)
 
 	return cmd.Run()
 }

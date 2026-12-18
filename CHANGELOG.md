@@ -1,0 +1,40 @@
+# Changelog
+
+## Unreleased (WP4: receipts, secrets, recheck)
+
+### Breaking
+
+- `skrun exec --production` refuses to run without a receipt key (`--sign-key-file`, mode 0600, or `--receipt-transit-addr` for OpenBao
+  Transit) and refuses `SKRUN_SIGNING_KEY` in the environment (decision D8). Checked before the authorization is consumed.
+- Production receipts are **receipt v2** DSSE envelopes (`application/vnd.skrun.receipt.v2+json`, skillspec schema) instead of v1 JSON. Verifiers
+  that only know v1 (sktrace `pkg/receipt`) cannot verify them until they add v2 (WP9). The free-text `aborted` member is replaced by
+  `result: ABORTED`, `aborted_at` and `abort_reason`.
+- `--recheck-interval` must be within 100 ms..5 min in production (`0` is refused).
+- Secrets reach the sandbox only as files named by `<NAME>_FILE` (Linux: tmpfs `/run/secrets/<NAME>` copied from a pipe fd), never as
+  environment values or bwrap argv. Skills reading `$NAME` must read `"$NAME_FILE"`.
+- Production secrets come only from skvault leases (`--vault-url`, `--vault-leases-file`, `--vault-token-file`); `SKRUN_SECRET_*` is not read in
+  production. The runtime package no longer reads `SKRUN_SECRET_*` at all (development runs resolve it in the CLI).
+- Tree digest follows skillspec `docs/tree-digest.md` v1: archives and directories that the spec refuses are refused (`..` segments anywhere,
+  backslash, control characters, invalid UTF-8, drive letters, NFC/case collisions, file/directory conflicts, pax global headers, zip
+  encryption/name mismatch/MS-DOS directory attribute/directory entries with data/non-ASCII names without the UTF-8 flag, empty trees,
+  symlink roots). Every digest of an accepted tree is unchanged (golden vector unchanged).
+
+### Added
+
+- `internal/receipt`: `ReceiptV2`, `SignV2`, `VerifyV2`, `ToV2`, `Signer` (file, memory, `TransitSigner`).
+- `skrun receipt verify --key-file` (key set with validity windows and revocation); v2 verification.
+- `--trace-parent` (else `TRACEPARENT`, else a new trace) recorded in the receipt.
+- `--decision`, `--require-production-gate`, `--gate-id`: optional verification of skgate's admission decision, Decision Contract v1.1
+  (`production`, `gate_id`, `key_custody`) when present, bound to the authorization. v1 decisions stay accepted without the requirements.
+- `internal/secret.SkvaultProvider` (skvault runner API), `LoadLeases`, `ReadTokenFile`, `Resolve`.
+- SIGINT/SIGTERM abort a production run with `abort_reason: signal` and a signed receipt.
+- skillspec tree-digest vectors (commit 6713047) and receipt-v2 schema copies in testdata, run in `go test`.
+
+### Fixed
+
+- `DecisionPayloadV1` accepts skgate's optional `tenant` member (a decision with a tenant was refused as carrying an unknown member).
+- `requireSandbox` in the Linux runtime tests binds `/lib64`, so the bubblewrap tests run instead of being skipped on x86-64 hosts.
+
+### Deprecated
+
+- v1 receipt verification (raw Ed25519 over `json.Marshal`) is kept for one release.

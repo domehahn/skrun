@@ -32,9 +32,9 @@ artifact + policy ─> digest verification ─> policy gate ─> sandbox isolati
   - **Linux**: Bubblewrap (`bwrap`) with unshared namespaces, read-only mounts, and `rlimits`.
   - **macOS**: Native Seatbelt (`sandbox-exec`) sandbox profile generation.
   - **Windows**: Job Objects with process, memory, and restricted token isolation.
-- **Cryptographic Provenance**: Generates Ed25519-signed runtime receipts capturing execution status, stdout/stderr, truncated output markers, and denied actions.
+- **Cryptographic Provenance**: Production runs emit a **receipt v2**: a DSSE envelope (`application/vnd.skrun.receipt.v2+json`, skillspec `schemas/skrun-receipt-v2.schema.json`) signed by a receipt key from a key file or OpenBao Transit, carrying key id, package and tree digest, decision, authorization, environment, tenant, trace parent, result/abort data and output digests (never raw output). Development runs keep the v1 receipt.
 - **Egress & MCP Brokering**: Domain wildcard filtering (`*.api.github.com`, `openai.com`) and MCP tool capability pattern matching (`filesystem/*`).
-- **Secret Isolation**: Ambient environment is cleared. Secrets are brokered explicitly via `SKRUN_SECRET_<NAME>` mapping.
+- **Secret Isolation**: Ambient environment is cleared. Secrets reach the sandbox only as files (`<NAME>_FILE`), never as argv or environment values; production redeems them from skvault leases.
 - **Symlink & Traversal Resistance**: Symlinks and non-regular files are rejected during directory hashing to prevent sandbox escape vulnerabilities.
 - **Zero Third-Party Dependencies**: Written entirely in Go with standard library components for security and auditability.
 
@@ -85,16 +85,27 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      -- ./my-skill-command
    ```
 
+   A production run **requires a receipt key**: `--sign-key-file` (hex Ed25519 key, mode 0600) or OpenBao Transit
+   (`--receipt-transit-addr https://bao:8200 --receipt-transit-key skrun-receipt --receipt-transit-token-file token`, or `SKRUN_TRANSIT_TOKEN`).
+   `SKRUN_SIGNING_KEY` is refused with `--production` (decision D8). `--recheck-interval` must be between 100 ms and 5 min (0 is refused).
+   All of this, and the optional `--decision` check below, is verified **before** the authorization is consumed. See
+   [docs/RECEIPTS_AND_SECRETS.md](docs/RECEIPTS_AND_SECRETS.md).
+
    Before anything runs skrun verifies the authorization offline (signature by a configured skgate key, environment, artifact digest of the
    directory, run id, commands, expiry of at most one hour) and then **consumes it at skgate** (`--attempt-id` is the idempotency key: repeating the
    same attempt after a lost response or a restart is accepted, another attempt of a spent authorization is refused). If skgate cannot be reached or
    its signed answer does not verify, nothing runs. While the command runs, `--recheck-interval` (default 30 s) re-checks the decision and aborts
-   the run on revocation (`receipt.aborted`). `--policy` is not accepted with `--production`.
+   the run on revocation (receipt v2 `result: ABORTED`, `abort_reason`, `aborted_at`). `--policy` is not accepted with `--production`.
 
    * `--package skill.tgz` (optional, recommended for skil-evidenced packages): the authorization binds the digest of the unpacked directory
      (`artifact_digest`, the signed `subject.tree_digest` of skil's evidence) and names the archive (`package_digest`). With `--package` skrun checks
      the archive's sha256 against `package_digest` and that unpacking it (in memory, regular files only, no links or escaping paths, packaging root
-     removed as skil does) yields exactly the bound directory digest, before anything is consumed.
+     removed as skil does) yields exactly the bound directory digest, before anything is consumed. Both digests follow the normative
+     skillspec `docs/tree-digest.md` (all shared vectors pass, `internal/artifact/testdata/skillspec`).
+   * `--decision evaluate-response.json` (optional) verifies the admission decision the authorization derives from and binds it to the
+     authorization. With `--require-production-gate` and/or `--gate-id g1,g2` it must carry skgate's Decision Contract v1.1 envelope
+     (`signed_decision_v1_1`) from a gate running with `--production`, a Transit-held key and an accepted gate id. Without those flags a v1-only
+     decision is accepted (v1 compatibility).
    * The authorization pins the executable per command (`executables`: resolved path, sha256). skrun refuses, before consuming, when `PATH` resolves
      the command to another file or the binary changed; a command without a pin is refused unless `--allow-unpinned-executables`.
 
@@ -109,8 +120,10 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
 
 5. **Verify Cryptographically Signed Receipt**:
    ```bash
-   skrun receipt verify --receipt /tmp/signed-receipt.json --key <HEX_ED25519_PUBLIC_KEY>
+   skrun receipt verify --receipt /tmp/signed-receipt.json --key <HEX_ED25519_PUBLIC_KEY>   # or --key-file <key set with rotation/revocation>
    ```
+   A v2 envelope is verified strictly (payloadType, one signature, key selected by keyid, key valid at `finished_at`, no unknown or duplicate
+   members, every schema rule). v1 receipts are still verified (deprecated, kept for one release).
 
 6. **Check System Sandbox Health**:
    ```bash
@@ -154,7 +167,17 @@ When a policy defines allowed secrets:
 "allowed_secrets": ["GITHUB_TOKEN"]
 ```
 
-`skrun` injects `GITHUB_TOKEN` into the execution environment **only** if `SKRUN_SECRET_GITHUB_TOKEN` is present in the host environment. Ambient host variables such as `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY` are never automatically inherited.
+the sandboxed process gets the value **as a file**: `GITHUB_TOKEN_FILE` names it (`/run/secrets/GITHUB_TOKEN` in the Linux bubblewrap sandbox, a
+0400 tmpfs file copied from a pipe fd; a 0400 file in the per-run private temp directory elsewhere). The value is never passed in bwrap's argv
+(`--setenv NAME VALUE` was readable by every local user in `/proc/<pid>/cmdline`) nor in any environment variable. **Breaking:** a skill that read
+`$GITHUB_TOKEN` must read `"$GITHUB_TOKEN_FILE"`.
+
+* **Production**: secrets come only from skvault leases: `--vault-url`, `--vault-leases-file` (0600 JSON `{"GITHUB_TOKEN": "skv_..."}` from the
+  orchestrator), runner token in `--vault-token-file` or `SKRUN_SKVAULT_TOKEN`, optional `--vault-ca-file`/`--vault-cert-file`/`--vault-key-file`/
+  `--vault-domain`. Every allowed secret needs a lease; a revoked, expired, spent or mismatching lease refuses the run (no fallback).
+  `SKRUN_SECRET_*` is never read in production.
+* **Development** (`--policy`): the value of `SKRUN_SECRET_GITHUB_TOKEN` is used if present. Ambient host variables such as `GITHUB_TOKEN` or
+  `AWS_SECRET_ACCESS_KEY` are never automatically inherited.
 
 ---
 

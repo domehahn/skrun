@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,7 +51,15 @@ type Request struct {
 	EvaluationAuthorizationDigest string
 	// Usage, when set, is filled by the backend with the CPU time and peak memory of the sandboxed process tree.
 	Usage *Usage
+	// Secrets are the values of the policy's allowed secrets, resolved by the caller through a secret provider (skvault in production). They
+	// reach the sandboxed process only as files (Linux bubblewrap: copied from a pipe fd into a tmpfs at /run/secrets; other backends: a 0400 file
+	// in the per-run private temp directory), named by <NAME>_FILE in its environment. A value is never put into a command line or an
+	// environment variable, and never read from the ambient environment by the runtime.
+	Secrets map[string]string
 }
+
+// SecretsDir is where the Linux sandbox sees the secret files.
+const SecretsDir = "/run/secrets"
 
 // Binding ties an execution to the skgate objects that authorized it.
 type Binding struct{ DecisionID, AuthorizationID, RunID, AttemptID string }
@@ -168,6 +177,13 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 			rc.ExecutableSHA256 = sum
 		}
 	}
+	for name := range req.Secrets {
+		if !slices.Contains(req.Policy.AllowedSecrets, name) {
+			rc.Error = "secret not allowed by policy"
+			rc.FinishedAt = time.Now().UTC()
+			return rc, fmt.Errorf("secret %q is not among the policy's allowed_secrets", name)
+		}
+	}
 	privTmp, err := os.MkdirTemp("", "skrun-run-*")
 	if err != nil {
 		rc.Error = err.Error()
@@ -210,6 +226,7 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 			return rc, fmt.Errorf("workspace snapshot: %w", err)
 		}
 	}
+	rc.Started = true
 	err = backend.Run(ctx, req, out, errOut)
 	if evaluation {
 		if wsAfter, serr := snapshotWorkspace(req.Workspace); serr != nil {
@@ -251,6 +268,14 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 	rc.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil
 	if cause := context.Cause(parent); cause != nil && !errors.Is(cause, context.Canceled) {
 		rc.Aborted = cause.Error()
+		rc.AbortedAt = time.Now().UTC()
+		var ae interface {
+			AbortReason() string
+			AbortedAt() time.Time
+		}
+		if errors.As(cause, &ae) {
+			rc.AbortReason, rc.AbortedAt = ae.AbortReason(), ae.AbortedAt()
+		}
 	}
 	rc.FinishedAt = time.Now().UTC()
 	if err == nil {
@@ -292,17 +317,51 @@ func (processBackend) Run(ctx context.Context, req Request, stdout, stderr io.Wr
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = filteredEnvTmp(req.Policy, req.TempDir)
+	senv, err := writeSecretFiles(req)
+	if err != nil {
+		return err
+	}
+	cmd.Env = append(cmd.Env, senv...)
 	return cmd.Run()
 }
 
+// filteredEnv is the whole environment of a sandboxed process: nothing of the host's environment except PATH. Secrets are not part of it (see
+// Request.Secrets); in particular the ambient SKRUN_SECRET_* variables of the host are never read here.
 func filteredEnv(p policy.Policy) []string {
-	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "LANG=C.UTF-8"}
-	for _, name := range p.AllowedSecrets {
-		if v, ok := os.LookupEnv("SKRUN_SECRET_" + name); ok {
-			env = append(env, name+"="+v)
-		}
+	return []string{"PATH=" + os.Getenv("PATH"), "HOME=/nonexistent", "LANG=C.UTF-8"}
+}
+
+// writeSecretFiles writes each secret to a 0400 file in a 0700 directory inside the per-run private temp directory (removed after the run) and
+// returns the <NAME>_FILE variables naming them. Used by the backends that cannot copy from a file descriptor into the sandbox.
+func writeSecretFiles(req Request) ([]string, error) {
+	if len(req.Secrets) == 0 {
+		return nil, nil
 	}
-	return env
+	if req.TempDir == "" {
+		return nil, errors.New("secrets need the per-run private temp directory")
+	}
+	dir := filepath.Join(req.TempDir, "secrets")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return nil, err
+	}
+	env := []string{"SKRUN_SECRETS_DIR=" + dir}
+	for _, name := range sortedKeys(req.Secrets) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(req.Secrets[name]), 0o400); err != nil {
+			return nil, fmt.Errorf("secret %s: %w", name, err)
+		}
+		env = append(env, name+"_FILE="+p)
+	}
+	return env, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // filteredEnvTmp is filteredEnv plus TMPDIR pointing at the per-run private temp directory.

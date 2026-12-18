@@ -20,7 +20,11 @@ func requireSandbox(t *testing.T) {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		t.Skip("SKIPPED: bubblewrap not installed")
 	}
-	if out, err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--proc", "/proc", "--", "/bin/true").CombinedOutput(); err != nil {
+	probe := []string{"--unshare-all", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", "--proc", "/proc"}
+	if _, err := os.Stat("/lib64"); err == nil { // the dynamic loader lives here on x86-64; without it the probe fails on a working bwrap
+		probe = append(probe, "--ro-bind", "/lib64", "/lib64")
+	}
+	if out, err := exec.Command("bwrap", append(probe, "--", "/bin/true")...).CombinedOutput(); err != nil {
 		t.Skipf("SKIPPED: bubblewrap cannot start a sandbox here (needs seccomp/apparmor unconfined and SYS_ADMIN in a container): %v %s", err, out)
 	}
 	if _, err := exec.LookPath("prlimit"); err != nil {

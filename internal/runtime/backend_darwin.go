@@ -60,6 +60,11 @@ func (s seatbeltBackend) Run(ctx context.Context, req Request, stdout, stderr io
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = filteredEnvTmp(req.Policy, req.TempDir)
+	senv, err := writeSecretFiles(req)
+	if err != nil {
+		return err
+	}
+	cmd.Env = append(cmd.Env, senv...)
 
 	return cmd.Run()
 }

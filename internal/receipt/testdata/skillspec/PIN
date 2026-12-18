@@ -1,0 +1,6 @@
+Copied verbatim from github.com/domehahn/skillspec, commit 6713047df41222b6620512c28211b56ab9844d00 (branch claude/project-thread-pkcvpa):
+  schemas/skrun-receipt-v2.schema.json   -> skrun-receipt-v2.schema.json
+  schemas/dsse-envelope.schema.json      -> dsse-envelope.schema.json
+  examples/skrun-receipt-v2.json         -> skrun-receipt-v2.json
+  examples/skrun-receipt-v2.dsse.json    -> skrun-receipt-v2.dsse.json  (signed by skillspec's PUBLISHED example key: never trust it)
+Do not edit. Re-copy from skillspec and update this commit when the contract changes.
