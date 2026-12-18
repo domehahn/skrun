@@ -14,9 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"runtime"
 	"strings"
 	"time"
+
+	"github.com/domehahn/skrun/internal/fsperm"
 )
 
 // SkvaultProvider is the skvault secret provider (skvault docs/SKRUN_PROVIDER.md, pkg/client.Provider): one run, one tree digest, one
@@ -153,8 +154,8 @@ func LoadLeases(path string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("lease file %s has mode %v: group/other access is refused (chmod 600)", path, st.Mode().Perm())
+	if err := fsperm.CheckOwnerOnly(path); err != nil {
+		return nil, fmt.Errorf("lease file %s: %v: group/other access is refused (chmod 600; on Windows an owner-only DACL)", path, err)
 	}
 	if !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, errors.New("lease file must be a regular file of at most 1 MiB")
@@ -178,12 +179,8 @@ func LoadLeases(path string) (map[string]string, error) {
 
 // ReadTokenFile reads a bearer token from a file only its owner may read.
 func ReadTokenFile(path string) (string, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("token file %s has mode %v: group/other access is refused (chmod 600)", path, st.Mode().Perm())
+	if err := fsperm.CheckOwnerOnly(path); err != nil {
+		return "", fmt.Errorf("token file %s: %v: group/other access is refused (chmod 600; on Windows an owner-only DACL)", path, err)
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/domehahn/skrun/internal/artifact"
+	"github.com/domehahn/skrun/internal/fsperm/fspermtest"
 	"github.com/domehahn/skrun/internal/policy"
 	"github.com/domehahn/skrun/internal/receipt"
 )
@@ -96,8 +97,8 @@ func TestProductionPreconditionsRefuseBeforeConsume(t *testing.T) {
 	}{
 		{"no receipt key", nil, nil, "requires a receipt signing key"},
 		{"key from env", func() { t.Setenv("SKRUN_SIGNING_KEY", strings.Repeat("ab", 64)) }, []string{"--sign-key-file", f.key}, "never comes from an environment variable"},
-		{"key file readable by others", func() { os.Unsetenv("SKRUN_SIGNING_KEY"); _ = os.Chmod(f.key, 0o644) }, []string{"--sign-key-file", f.key}, "group/other access"},
-		{"recheck 0", func() { _ = os.Chmod(f.key, 0o600) }, []string{"--sign-key-file", f.key, "--recheck-interval", "0"}, "--recheck-interval 0"},
+		{"key file readable by others", func() { os.Unsetenv("SKRUN_SIGNING_KEY"); fspermtest.ExposeToOthers(t, f.key) }, []string{"--sign-key-file", f.key}, "group/other access"},
+		{"recheck 0", func() { fspermtest.MakeOwnerOnly(t, f.key) }, []string{"--sign-key-file", f.key, "--recheck-interval", "0"}, "--recheck-interval 0"},
 		{"recheck 24h", nil, []string{"--sign-key-file", f.key, "--recheck-interval", "24h"}, "outside"},
 		{"bad traceparent", nil, []string{"--sign-key-file", f.key, "--trace-parent", "00-zz"}, "traceparent"},
 		{"gate requirement without decision", nil, []string{"--sign-key-file", f.key, "--require-production-gate"}, "need --decision"},

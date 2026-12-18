@@ -9,6 +9,9 @@
 - Production receipts are **receipt v2** DSSE envelopes (`application/vnd.skrun.receipt.v2+json`, skillspec schema) instead of v1 JSON. Verifiers
   that only know v1 (sktrace `pkg/receipt`) cannot verify them until they add v2 (WP9). The free-text `aborted` member is replaced by
   `result: ABORTED`, `aborted_at` and `abort_reason`.
+- Owner-only credential files are enforced on Windows too: the receipt key, skvault lease/token and Transit token files were not checked there
+  (the mode check was skipped); they are now checked against the file's DACL (see docs/RECEIPTS_AND_SECRETS.md), and the per-run temp directory
+  gets an owner-only DACL.
 - `--recheck-interval` must be within 100 ms..5 min in production (`0` is refused).
 - Secrets reach the sandbox only as files named by `<NAME>_FILE` (Linux: tmpfs `/run/secrets/<NAME>` copied from a pipe fd), never as
   environment values or bwrap argv. Skills reading `$NAME` must read `"$NAME_FILE"`.

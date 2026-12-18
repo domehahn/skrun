@@ -16,10 +16,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/domehahn/skrun/internal/fsperm"
 )
 
 // Key custody of a receipt signer (decision D8: production keys come from a key file or OpenBao Transit, never from an environment variable).
@@ -86,8 +87,10 @@ func LoadKeyFile(path string, strictPerms bool) (Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strictPerms && runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("receipt key file %s has mode %v: group/other access is refused in production (chmod 600)", path, st.Mode().Perm())
+	if strictPerms {
+		if err := fsperm.CheckOwnerOnly(path); err != nil {
+			return nil, fmt.Errorf("receipt key file %s: %v: group/other access is refused in production (chmod 600; on Windows an owner-only DACL)", path, err)
+		}
 	}
 	if !st.Mode().IsRegular() || st.Size() > 4096 {
 		return nil, errors.New("receipt key file must be a small regular file")

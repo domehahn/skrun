@@ -20,6 +20,7 @@ import (
 
 	"github.com/domehahn/skrun/internal/artifact"
 	"github.com/domehahn/skrun/internal/broker"
+	"github.com/domehahn/skrun/internal/fsperm"
 	"github.com/domehahn/skrun/internal/policy"
 	"github.com/domehahn/skrun/internal/receipt"
 )
@@ -191,6 +192,12 @@ func Execute(req Request) (rc receipt.Receipt, runErr error) {
 		return rc, fmt.Errorf("per-run temp dir: %w", err)
 	}
 	defer os.RemoveAll(privTmp)
+	// owner-only on every platform: MkdirTemp's 0700 means nothing on Windows, where the directory would inherit the parent's DACL instead
+	if err := fsperm.MakePrivateDir(privTmp); err != nil {
+		rc.Error = err.Error()
+		rc.FinishedAt = time.Now().UTC()
+		return rc, fmt.Errorf("per-run temp dir: %w", err)
+	}
 	if privTmp, err = filepath.EvalSymlinks(privTmp); err != nil { // the sandbox matches resolved paths (/var -> /private/var)
 		rc.Error = err.Error()
 		rc.FinishedAt = time.Now().UTC()
@@ -332,7 +339,8 @@ func filteredEnv(p policy.Policy) []string {
 }
 
 // writeSecretFiles writes each secret to a 0400 file in a 0700 directory inside the per-run private temp directory (removed after the run) and
-// returns the <NAME>_FILE variables naming them. Used by the backends that cannot copy from a file descriptor into the sandbox.
+// returns the <NAME>_FILE variables naming them. Used by the backends that cannot copy from a file descriptor into the sandbox. On Windows the
+// mode bits are only the read-only attribute; the files are owner-only through the DACL fsperm.MakePrivateDir put on the per-run directory.
 func writeSecretFiles(req Request) ([]string, error) {
 	if len(req.Secrets) == 0 {
 		return nil, nil
