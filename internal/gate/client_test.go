@@ -366,7 +366,7 @@ func TestMonitorDisabledDoesNothing(t *testing.T) {
 
 // WP4: the abort cause carries the receipt-v2 abort_reason vocabulary and the time of the abort.
 func TestMonitorAbortReasons(t *testing.T) {
-	for status, want := range map[string]string{"revoked": "revoked", "quarantined": "quarantined", "not-allow": "recheck_failed", "unknown": "recheck_failed"} {
+	for status, want := range map[string]string{"revoked": "revoked", "quarantined": "quarantined", "not-allow": "recheck_failed", "unknown": "recheck_failed", "policy-superseded": "recheck_failed"} {
 		cause := runMonitor(func(context.Context) (StatusResult, error) { return StatusResult{Status: status}, nil }, 3, 2*time.Second)
 		var ae *AbortError
 		if !errors.As(cause, &ae) || ae.Reason != want || ae.At.IsZero() {

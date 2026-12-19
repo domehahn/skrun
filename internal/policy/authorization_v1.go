@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -23,6 +24,14 @@ const (
 	maxAuthorizationLifetime = time.Hour
 	maxAuthorizationUses     = 10
 )
+
+// assuranceEnvironmentPrefix names the evaluation-only environments (skgate policy.AssuranceEnvironmentPrefix, skrun internal/evaluation).
+const assuranceEnvironmentPrefix = "assurance-"
+
+// evaluationAuthorizationPayloadType is skeval's Evaluation Authorization (internal/evaluation.PayloadType): never an execution authorization.
+const evaluationAuthorizationPayloadType = "application/vnd.skeval.evaluation-authorization.v1+json"
+
+var errEvaluationOnly = errors.New("this is an Evaluation Authorization, which authorizes an evaluation run in an assurance-* environment only (skrun exec --evaluation), never a productive execution")
 
 var errAdmissionOnly = errors.New("this is an admission decision, which admits an artifact but authorizes no execution: request an execution authorization (POST /api/v1/execution-authorizations) for this run")
 
@@ -66,15 +75,26 @@ func VerifyAuthorizationV1(data []byte, ks KeySet, expectedEnvironment, artifact
 	if expectedEnvironment == "" || artifactDigest == "" || runID == "" {
 		return zero, errors.New("environment, artifact digest and run id are all required to bind an execution authorization")
 	}
+	if strings.HasPrefix(expectedEnvironment, assuranceEnvironmentPrefix) {
+		// assurance-* environments run evaluations only (skrun exec --evaluation with an Evaluation Authorization); skgate never admits into
+		// them (its policy refuses assurance-* names in policy.environments), so a productive execution there is refused on this side too.
+		return zero, fmt.Errorf("environment %q is an assurance environment: it runs evaluations only (--evaluation), never a productive execution", expectedEnvironment)
+	}
 	env, err := extractEnvelopeField(data, "signed_authorization")
 	if err != nil {
 		if dec, derr := extractEnvelopeField(data, "signed_decision"); derr == nil && dec.PayloadType == DecisionPayloadType {
 			return zero, errAdmissionOnly // the whole evaluate response
 		}
+		if ea, eerr := extractEnvelopeField(data, "signed_evaluation_authorization"); eerr == nil && ea.PayloadType == evaluationAuthorizationPayloadType {
+			return zero, errEvaluationOnly // skgate's evaluation-authorization issue response
+		}
 		return zero, err
 	}
 	if env.PayloadType == DecisionPayloadType {
 		return zero, errAdmissionOnly
+	}
+	if env.PayloadType == evaluationAuthorizationPayloadType {
+		return zero, errEvaluationOnly
 	}
 	raw, key, err := ks.verify(env, AuthorizationPayloadType, now)
 	if err != nil {
