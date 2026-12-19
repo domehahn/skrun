@@ -28,7 +28,7 @@ func statusAbortReason(status string) string {
 	case "quarantined":
 		return "quarantined"
 	}
-	return "recheck_failed" // not-allow, unknown, anything else skgate answers
+	return "recheck_failed" // not-allow, policy-superseded (the policy changed since admission: re-evaluate), unknown, anything else skgate answers
 }
 
 // Monitor re-checks, every interval, that the run may continue and cancels it otherwise. This closes the window between "consumed" and "finished"

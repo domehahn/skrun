@@ -1,5 +1,14 @@
 # Changelog
 
+
+## Unreleased (E07)
+
+- `exec --production` refuses an Evaluation Authorization (`application/vnd.skeval.evaluation-authorization.v1+json`, bare or in the
+  `signed_evaluation_authorization` member) with an explicit error, even if its signer were in the production key set, and refuses any
+  `assurance-*` environment: assurance environments run evaluations only (`exec --evaluation`).
+- The in-flight re-check aborts on skgate's new `policy-superseded` status (skgate `8e3891ad`: the policy changed since admission) with
+  abort reason `recheck_failed` (test added).
+
 ## Unreleased (WP4: receipts, secrets, recheck)
 
 ### Breaking

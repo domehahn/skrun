@@ -227,3 +227,41 @@ func TestKeySetParsingIsStrict(t *testing.T) {
 	}
 	_ = ed25519.PublicKeySize
 }
+
+// E07: an Evaluation Authorization is never usable as a productive execution authorization, whoever signed it and however it is wrapped, and
+// an assurance-* environment never runs a productive execution.
+func TestAnEvaluationAuthorizationIsNeverAnExecutionAuthorization(t *testing.T) {
+	s := newSigner(t)
+	ks := SingleKey(s.pub) // even when the evaluation authorizer's key were (wrongly) in the production key set
+	ea := map[string]any{"schema_version": "skeval.evaluation-authorization/v1", "authorization_id": "ea-1", "purpose": "evaluation",
+		"environment": "assurance-eval", "audience": "skrun-evaluation", "artifact_digest": dig, "run_id": "run-1", "task_id": "task-1",
+		"issued_at": now.Add(-time.Minute).Format(time.RFC3339), "expires_at": now.Add(4 * time.Minute).Format(time.RFC3339),
+		"grants": map[string]any{"execution": false, "admission": false, "promotion": false}, "issued_by": "skgate", "key_id": KeyIDOf(s.pub)}
+	raw, _ := json.Marshal(ea)
+	bare := envelope(s, raw, evaluationAuthorizationPayloadType)
+	for _, env := range []string{"production", "assurance-eval"} {
+		if _, err := VerifyAuthorizationV1(bare, ks, env, dig, "run-1", now); err == nil {
+			t.Fatalf("%s: an Evaluation Authorization verified as an execution authorization", env)
+		}
+	}
+	if _, err := VerifyAuthorizationV1(bare, ks, "production", dig, "run-1", now); err == nil || !strings.Contains(err.Error(), "Evaluation Authorization") {
+		t.Fatalf("no explanation: %v", err)
+	}
+	var env map[string]any
+	_ = json.Unmarshal(bare, &env)
+	wrapped, _ := json.Marshal(map[string]any{"authorization_id": "ea-1", "signed_evaluation_authorization": env})
+	if _, err := VerifyAuthorizationV1(wrapped, ks, "production", dig, "run-1", now); err == nil || !strings.Contains(err.Error(), "Evaluation Authorization") {
+		t.Fatalf("wrapped: %v", err)
+	}
+	// re-labelling the payload type does not help: the signature covers the type
+	env["payloadType"] = AuthorizationPayloadType
+	relabelled, _ := json.Marshal(env)
+	if _, err := VerifyAuthorizationV1(relabelled, ks, "production", dig, "run-1", now); err == nil {
+		t.Fatal("a relabelled Evaluation Authorization verified")
+	}
+	// a correctly signed execution authorization for an assurance-* environment is refused as well
+	assurance := signAuthz(s, func(p map[string]any) { p["environment"] = "assurance-eval" })
+	if _, err := VerifyAuthorizationV1(assurance, ks, "assurance-eval", dig, "run-1", now); err == nil || !strings.Contains(err.Error(), "assurance environment") {
+		t.Fatalf("assurance-* productive execution: %v", err)
+	}
+}
