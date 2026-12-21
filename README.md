@@ -30,6 +30,7 @@ artifact + policy ─> digest verification ─> policy gate ─> sandbox isolati
 - **Fail-Closed Security**: Production mode (`--production`) strictly refuses to run if native OS sandbox tools are unavailable.
 - **Cross-Platform Secure Backends**:
   - **Linux**: Bubblewrap (`bwrap`) with unshared namespaces, read-only mounts, and `rlimits`.
+    Inside a container runtime (runc, gVisor) bwrap only starts under relaxed seccomp; measured in [docs/SANDBOX_COMPATIBILITY.md](docs/SANDBOX_COMPATIBILITY.md).
   - **macOS**: Native Seatbelt (`sandbox-exec`) sandbox profile generation.
   - **Windows**: Job Objects with process, memory, and restricted token isolation.
 - **Cryptographic Provenance**: Production runs emit a **receipt v2**: a DSSE envelope (`application/vnd.skrun.receipt.v2+json`, skillspec `schemas/skrun-receipt-v2.schema.json`) signed by a receipt key from a key file or OpenBao Transit, carrying key id, package and tree digest, decision, authorization, environment, tenant, trace parent, result/abort data and output digests (never raw output). Development runs keep the v1 receipt.
