@@ -60,6 +60,8 @@ func execCmd(args []string) error {
 	vaultKey := fs.String("vault-key-file", "", "client key for skvault mTLS")
 	vaultDomain := fs.String("vault-domain", "", "egress domain the leases are bound to, if any")
 	skgateKeyFile := fs.String("skgate-key-file", "", "skgate decision public key: a hex Ed25519 public key, or a JSON key set with validity windows and revocation (rotation)")
+	stdoutFile := fs.String("stdout-file", "", "write the command's stdout (exactly the bytes the receipt's stdout_digest covers, policy-truncated) to this new file (absolute, must not exist, outside workspace and artifact dir, mode 0600)")
+	stderrFile := fs.String("stderr-file", "", "like --stdout-file for stderr (stderr_digest)")
 	captureOutput := fs.Bool("capture-output", false, "capture raw stdout/stderr in receipt (defaults to false in production)")
 	authzFile := fs.String("authorization", "", "production: the skgate execution authorization for this run (the admission decision alone is refused)")
 	runID := fs.String("run-id", "", "production: the run id the authorization is bound to")
@@ -86,6 +88,15 @@ func execCmd(args []string) error {
 	}
 	if *art == "" {
 		return errors.New("--artifact-dir is required")
+	}
+	outs := outputFiles{stdout: *stdoutFile, stderr: *stderrFile}
+	if outs.requested() {
+		if *evalMode {
+			return errors.New("--stdout-file and --stderr-file are not supported with --evaluation")
+		}
+		if err := outs.prepare(*workspace, *art); err != nil {
+			return err
+		}
 	}
 	if !*evalMode && (*evalAuthz != "" || *evalKeys != "" || *evalReplay != "" || *runnerKeyID != "") {
 		return errors.New("--evaluation-authorization, --evaluation-key-file, --evaluation-replay-dir and --runner-key-id are only meaningful with --evaluation")
@@ -290,7 +301,7 @@ func execCmd(args []string) error {
 		Command:       cmdArgs[0],
 		Args:          cmdArgs[1:],
 		Production:    *prod,
-		CaptureOutput: *captureOutput,
+		CaptureOutput: *captureOutput || outs.requested(),
 		SignKey:       privKey,
 		Context:       ctx,
 		Secrets:       secrets,
@@ -302,6 +313,11 @@ func execCmd(args []string) error {
 	rc, runErr := run.Execute(req)
 	cancel(nil)
 	<-monitorDone
+	// The output files are written before the receipt that digests them; a failure here never suppresses the receipt.
+	var outErr error
+	if outs.requested() && rc.Started {
+		outErr = outs.write(rc.Stdout, rc.Stderr)
+	}
 	if *prod {
 		// Production emits receipt v2 only: a DSSE envelope signed by the receipt key. Nothing unsigned is written.
 		b, err := writeV2Receipt(*receiptPath, rc, v2Binding(authz, attempt, tenant, trace), signer)
@@ -312,7 +328,7 @@ func execCmd(args []string) error {
 		// Post-run record at skgate: audit evidence that the consumed attempt finished and what it produced. The use was spent at Consume, so a
 		// failure here is reported but does not change the outcome of the run.
 		completeAtGate(client, authz, attempt, receipt.ToV2(rc, v2Binding(authz, attempt, tenant, trace)).Result, b)
-		return runErr
+		return errors.Join(runErr, outErr)
 	}
 	b, _ := json.MarshalIndent(rc, "", "  ")
 	b = append(b, '\n')
@@ -320,7 +336,7 @@ func execCmd(args []string) error {
 		return err
 	}
 	fmt.Printf("receipt: %s\n", *receiptPath)
-	return runErr
+	return errors.Join(runErr, outErr)
 }
 
 func v2Binding(a policy.AuthorizationPayloadV1, attempt, tenant, trace string) receipt.V2Binding {

@@ -53,7 +53,78 @@ var (
 // productionAssurance is a production policy's assurance block: every production invariant set.
 func productionAssurance(minVersion string) map[string]any {
 	return map[string]any{"provider": "skil", "minimum_version": minVersion, "maximum_age": "168h",
-		"require_complete": true, "require_evaluation": true, "require_tree_digest": true}
+		"require_complete": true, "require_evaluation": true, "require_tree_digest": true, "require_sbom": true}
+}
+
+// productionSignatures and productionProvenance are the signatures and provenance blocks of a production policy (skgate main 7c1ec67c, #13): the
+// artifact signature statement and the in-toto provenance of a builder key from the trust registry are verified, not only the evidence signature.
+func productionSignatures() map[string]any {
+	return map[string]any{"required": true, "trusted_identities": []string{}, "trust_bundle": true}
+}
+
+func productionProvenance() map[string]any { return map[string]any{"required": true} }
+
+// builderKey is a test builder key (trust-registry purpose builder): it signs the in-toto provenance statement about the package digest.
+type builderKey struct{ verifierKey }
+
+func newBuilderKey(t *testing.T) builderKey { return builderKey{newVerifierKey(t)} }
+
+func (k builderKey) trusted() map[string]any {
+	m := k.verifierKey.trusted()
+	m["purpose"] = "builder"
+	return m
+}
+
+// provenance is the DSSE in-toto statement (SLSA provenance predicate) about exactly pkg, as skgate's testutil.Provenance signs it.
+func (k builderKey) provenance(pkg string) map[string]any {
+	st, _ := json.Marshal(map[string]any{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+		"subject":   []any{map[string]any{"name": "skill", "digest": map[string]any{"sha256": strings.TrimPrefix(pkg, "sha256:")}}},
+		"predicate": map[string]any{"buildDefinition": map[string]any{"buildType": "skrun-e2e"}}})
+	const typ = "application/vnd.in-toto+json"
+	pae := append([]byte(fmt.Sprintf("DSSEv1 %d %s %d ", len(typ), typ, len(st))), st...)
+	return map[string]any{"payloadType": typ, "payload": base64.StdEncoding.EncodeToString(st),
+		"signatures": []map[string]string{{"keyid": k.id, "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(k.priv, pae))}}}
+}
+
+// skillBOM is the skil.skill-bom/v1 member of the evidence for an artifact directory (flat: the e2e artifacts hold files only): the real file
+// digests, sorted by path, bom_digest = sha256 of the canonical JSON with bom_digest "" (as skil's SkillBOMV1.ComputeDigest and skgate re-check it).
+func skillBOM(t *testing.T, pkg, tree, artDir string) map[string]any {
+	t.Helper()
+	entries, err := os.ReadDir(artDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []any{}
+	for _, e := range entries { // ReadDir is sorted by name
+		if e.IsDir() {
+			t.Fatalf("skillBOM: nested directory %s in the e2e artifact", e.Name())
+		}
+		b, err := os.ReadFile(filepath.Join(artDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		files = append(files, map[string]any{"path": e.Name(), "sha256": hex.EncodeToString(sum[:])})
+	}
+	bom := map[string]any{"format": "skil.skill-bom/v1", "package_digest": pkg, "tree_digest": tree, "files": files, "dependencies": []any{}, "license": "MIT", "bom_digest": ""}
+	canon, _ := json.Marshal(bom)
+	sum := sha256.Sum256(canon)
+	bom["bom_digest"] = "sha256:" + hex.EncodeToString(sum[:])
+	return bom
+}
+
+// evidencePipeline returns the skil evidence-pipeline members of complete evidence (skgate re-derives `complete` from them; require_complete
+// counts nothing else): every baseline check executed, the evaluation check bound to the Verified Evaluation's record digest.
+func evidencePipeline(evalRecordDigest string) ([]any, map[string]any) {
+	var checks []any
+	for _, id := range []string{"static-scan", "dependency-analysis", "vulnerability-lookup", "malware-signatures", "capability-analysis", "assurance-closure", "evaluation", "package-signature", "provenance"} {
+		c := map[string]any{"id": id, "required": true, "outcome": "executed"}
+		if id == "evaluation" {
+			c["result_digest"] = evalRecordDigest
+		}
+		checks = append(checks, c)
+	}
+	return checks, map[string]any{"profile": "skil.evidence-pipeline/v1", "policy_version": "skil.required-checks/v1"}
 }
 
 // productionEvaluationPolicy is the policy.evaluation block that productionEvaluation satisfies.

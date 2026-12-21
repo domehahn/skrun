@@ -108,6 +108,11 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      decision is accepted (v1 compatibility).
    * The authorization pins the executable per command (`executables`: resolved path, sha256). skrun refuses, before consuming, when `PATH` resolves
      the command to another file or the binary changed; a command without a pin is refused unless `--allow-unpinned-executables`.
+   * `--stdout-file /abs/out --stderr-file /abs/err` (optional): hands the command's output to the caller (a broker that must return a tool
+     result). The receipt carries only `stdout_digest`/`stderr_digest`; the files hold exactly the bytes those digests cover (policy-truncated),
+     so the caller binds what it read to the signed receipt by recomputing sha256. Each path must be absolute and new (created `O_EXCL`, mode
+     0600, never through a symlink) and lie outside the workspace and the artifact directory; checked before the authorization is consumed.
+     Written only when the command started; not available with `--evaluation`.
 
 4b. **Evaluate an unadmitted artifact once** (skeval Evaluation Authorization, assurance environment, no skgate decision; see [docs/EVALUATION_MODE.md](docs/EVALUATION_MODE.md)):
    ```bash
