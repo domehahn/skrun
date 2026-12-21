@@ -275,3 +275,53 @@ func TestVerifyOptionalDecision(t *testing.T) {
 		t.Fatal("a decision the authorization does not derive from was accepted")
 	}
 }
+
+// --stdout-file/--stderr-file are checked BEFORE the authorization is consumed: no overwrite, no relative path, nothing the sandboxed command
+// could prepare (inside the workspace or the artifact directory), not both streams in one file, not with --evaluation.
+func TestOutputFilesRefusedBeforeConsume(t *testing.T) {
+	f := newProdFixture(t, nil)
+	t.Setenv("SKRUN_SKGATE_TOKEN", "runner-token-for-the-stand-in")
+	os.Unsetenv("SKRUN_SIGNING_KEY")
+	out := t.TempDir()
+	existing := filepath.Join(out, "exists")
+	_ = os.WriteFile(existing, []byte("old"), 0o600)
+	dangling := filepath.Join(out, "dangling")
+	if err := os.Symlink(filepath.Join(out, "nowhere"), dangling); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"existing file", []string{"--stdout-file", existing}, "refusing an existing path"},
+		{"dangling symlink", []string{"--stdout-file", dangling}, "refusing an existing path"},
+		{"relative", []string{"--stdout-file", "out.txt"}, "absolute path"},
+		{"inside the workspace", []string{"--stdout-file", filepath.Join(f.ws, "out")}, "inside"},
+		{"inside the artifact dir", []string{"--stderr-file", filepath.Join(f.art, "err")}, "inside"},
+		{"same file", []string{"--stdout-file", filepath.Join(out, "o"), "--stderr-file", filepath.Join(out, "o")}, "must differ"},
+		{"missing parent", []string{"--stdout-file", filepath.Join(out, "no", "o")}, "no such file"},
+	}
+	for _, c := range cases {
+		err := f.exec(append([]string{"--sign-key-file", f.key}, c.args...)...)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err=%v, want %q", c.name, err, c.want)
+		}
+	}
+	if b, _ := os.ReadFile(existing); string(b) != "old" {
+		t.Fatal("an existing file was overwritten")
+	}
+	if err := execCmd([]string{"--evaluation", "--artifact-dir", f.art, "--stdout-file", filepath.Join(out, "e"), "--", "echo"}); err == nil || !strings.Contains(err.Error(), "not supported with --evaluation") {
+		t.Errorf("evaluation: %v", err)
+	}
+	if n := f.consumes.Load(); n != 0 {
+		t.Fatalf("refused output files consumed the authorization %d times", n)
+	}
+	// positive control: a fresh path outside workspace and artifact dir gets as far as the consume
+	if err := f.exec("--sign-key-file", f.key, "--allow-unpinned-executables", "--stdout-file", filepath.Join(out, "fresh")); err == nil || !strings.Contains(err.Error(), "not consumed") {
+		t.Fatalf("positive control: %v", err)
+	}
+	if f.consumes.Load() == 0 {
+		t.Fatal("positive control never reached the consume")
+	}
+}

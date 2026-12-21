@@ -124,7 +124,9 @@ func makeEvidence(t *testing.T, tmp, artDir, digest string) (map[string]any, str
 		"capabilities": []string{"filesystem_read"}, "risk": map[string]any{"trust_score": 90, "trust_level": "HIGH"},
 		"complete": true, "issued_at": issued.Format(time.RFC3339), "expires_at": issued.Add(24 * time.Hour).Format(time.RFC3339),
 		"evidence_digest": "sha256:" + strings.Repeat("e", 64),
+		"sbom":            skillBOM(t, digest, digest, artDir),
 	}
+	ev["checks"], ev["pipeline"] = evidencePipeline("sha256:" + strings.Repeat("1", 64)) // the record digest of productionEvaluation
 	raw, _ := json.Marshal(ev)
 	const typ = "application/vnd.skil.security-evidence.v1+json"
 	paeB := append([]byte(fmt.Sprintf("DSSEv1 %d %s %d ", len(typ), typ, len(raw))), raw...)
@@ -217,9 +219,9 @@ func TestEndToEndProductionExecution(t *testing.T) {
 		// production Verified Evaluation (adp-harness, attested provider model, pinned driver and runner key)
 		"assurance":    productionAssurance("0.6.0"),
 		"evaluation":   productionEvaluationPolicy(),
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"signatures":   productionSignatures(),
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
-		"provenance":   map[string]any{"required": false},
+		"provenance":   productionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
 			// NEW-2: the authorization pins the binaries (resolved path + sha256); skrun refuses anything PATH resolves to that differs
@@ -229,8 +231,8 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	pb, _ := json.Marshal(pol)
 	_ = os.WriteFile(polFile, pb, 0o600)
 
-	vk := newVerifierKey(t)
-	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}, vk.trusted()}, nil)
+	vk, bk := newVerifierKey(t), newBuilderKey(t)
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": "evidence-key", "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": evPEM}, vk.trusted(), bk.trusted()}, nil)
 	// the policy validator is the migration gate: it accepts this policy
 	if b, err := exec.Command(skgateBin, "policy", "validate", "--policy", polFile).CombinedOutput(); err != nil {
 		t.Fatalf("skgate policy validate: %v\n%s", err, b)
@@ -287,7 +289,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	}
 
 	evalReq := map[string]any{"subject": map[string]any{"name": "e2e", "version": "1.0.0", "digest": digest}, "environment": "production",
-		"evidence": map[string]any{"subject_digest": digest, "security_evidence": evEnv}}
+		"evidence": map[string]any{"subject_digest": digest, "security_evidence": evEnv, "dsse_envelope": bk.provenance(digest)}}
 	// require_evaluation: without a Verified Evaluation there is no ALLOW
 	if code, resp := call(adminTok, "POST", "/api/v1/evaluate", evalReq); code != 200 || !strings.Contains(string(resp), "SKGATE-EVALUATION-MISSING") || strings.Contains(string(resp), `"decision":"ALLOW"`) {
 		t.Fatalf("ALLOW without a verified evaluation (%d): %s", code, resp)
@@ -412,6 +414,29 @@ func TestEndToEndProductionExecution(t *testing.T) {
 	if sandbox {
 		if so, se, err := skrun(a1, "run-1", "attempt-00000000000000c1", nil, "echo", "hello"); err != nil || !strings.Contains(so, "replay=true") {
 			t.Fatalf("retry of the same attempt: err=%v %s %s", err, so, se)
+		}
+	}
+
+	// ---- 2a. the caller receives the output in files whose sha256 is the receipt's stdout_digest / stderr_digest (a broker's tool result) ----
+	if sandbox {
+		ao := issue("run-1o", "echo")
+		outDir := t.TempDir()
+		outF, errF := filepath.Join(outDir, "stdout"), filepath.Join(outDir, "stderr")
+		if _, se, err := skrun(ao, "run-1o", "attempt-00000000000000o1", []string{"--stdout-file", outF, "--stderr-file", errF}, "echo", "brokered", "output"); err != nil {
+			t.Fatalf("run with output files: %v %s", err, se)
+		}
+		got, err := os.ReadFile(outF)
+		if err != nil || string(got) != "brokered output\n" {
+			t.Fatalf("stdout file: %q %v", got, err)
+		}
+		ro := receiptOf("run-1o", "attempt-00000000000000o1")
+		sum := sha256.Sum256(got)
+		empty := sha256.Sum256(nil)
+		if ro["stdout_digest"] != "sha256:"+hex.EncodeToString(sum[:]) || ro["stderr_digest"] != "sha256:"+hex.EncodeToString(empty[:]) {
+			t.Fatalf("the output files are not what the receipt digests: %v", ro)
+		}
+		if st, err := os.Stat(outF); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
+			t.Fatalf("stdout file mode: %v %v", st.Mode(), err)
 		}
 	}
 

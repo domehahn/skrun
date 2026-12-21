@@ -98,12 +98,13 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 	pkgDigest := "sha256:" + built.Sha
 	author := skilKeygen(t, skilBin, filepath.Join(tmp, "author.pem"))
 	evk := skilKeygen(t, skilBin, filepath.Join(tmp, "evidence.pem"))
+	builder := skilKeygen(t, skilBin, filepath.Join(tmp, "builder.pem")) // signs the in-toto provenance; skgate trusts it as purpose builder
 	authorKeys := filepath.Join(tmp, "author-keys.json")
-	ab, _ := json.Marshal(map[string]string{author.ID: author.Pub})
+	ab, _ := json.Marshal(map[string]string{author.ID: author.Pub, builder.ID: builder.Pub})
 	_ = os.WriteFile(authorKeys, ab, 0o600)
 	sig, prov, osv := filepath.Join(tmp, "package-signature.json"), filepath.Join(tmp, "provenance.json"), filepath.Join(tmp, "osv.json")
 	mustRun(t, skilBin, "package", "sign", pkg, "--signing-key", author.File, "--output", sig)
-	mustRun(t, skilBin, "provenance", "create", pkg, "--repository", "https://example.test/repo", "--commit", "0123456789abcdef", "--builder", "ci-builder", "--signing-key", author.File, "--output", prov)
+	mustRun(t, skilBin, "provenance", "create", pkg, "--repository", "https://example.test/repo", "--commit", "0123456789abcdef", "--builder", "ci-builder", "--signing-key", builder.File, "--output", prov)
 	_ = os.WriteFile(osv, []byte("{}"), 0o600)
 	// the Verified Evaluation (test vector signed by a test evaluation-verifier key, see skgate_production_helper_test.go) is bound to the package
 	// digest and to the package's tree digest; skil derives the evaluation check from it and skgate verifies it again
@@ -169,14 +170,15 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		// every production invariant; REVIEW additionally needs a signed approval
 		"assurance":    withReviewApproval(productionAssurance("0.1.0")),
 		"evaluation":   productionEvaluationPolicy(),
-		"signatures":   map[string]any{"required": false, "trusted_identities": []string{}, "trust_bundle": true},
+		"signatures":   productionSignatures(),
 		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
-		"provenance":   map[string]any{"required": false},
+		"provenance":   productionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
 			"executables": map[string]any{"echo": pinOf(t, "echo")}},
 	}
-	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}, vk.trusted()},
+	trust := writeTrustBundle(t, tmp, []map[string]any{{"id": evk.ID, "purpose": "evidence-provider", "algorithm": "ed25519", "public_key_pem": pubPEM(t, evk.Pub)}, vk.trusted(),
+		{"id": builder.ID, "purpose": "builder", "algorithm": "ed25519", "public_key_pem": pubPEM(t, builder.Pub)}},
 		[]map[string]any{{"id": "alice", "algorithm": "ed25519", "public_key_pem": apPEM}})
 	polFile := filepath.Join(tmp, "policy.json")
 	pj, _ := json.Marshal(pol)
@@ -219,7 +221,11 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		SignedDecision json.RawMessage `json:"signed_decision"`
 		Reasons        []struct{ Code string }
 	}
-	evidence := map[string]any{"subject_digest": pkgDigest, "security_evidence": evEnv, "verified_evaluation": ve}
+	var provEnv map[string]any // the real skil in-toto provenance (DSSE), verified by skgate against the builder key (signatures/provenance.required)
+	if pr, err := os.ReadFile(prov); err != nil || json.Unmarshal(pr, &provEnv) != nil {
+		t.Fatalf("provenance: %v", err)
+	}
+	evidence := map[string]any{"subject_digest": pkgDigest, "security_evidence": evEnv, "verified_evaluation": ve, "dsse_envelope": provEnv}
 	evaluate := func(approvals ...any) decision {
 		req := map[string]any{"subject": map[string]any{"name": "safe-reviewer", "version": "1.0.0", "digest": pkgDigest}, "environment": "production",
 			"evidence": evidence}

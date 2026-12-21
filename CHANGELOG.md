@@ -1,6 +1,16 @@
 # Changelog
 
 
+## Unreleased (ADP-E05-R019: skrun as the broker's executor)
+
+- `exec --stdout-file` / `--stderr-file`: the command's output for the caller, exactly the bytes the receipt's `stdout_digest` /
+  `stderr_digest` cover. New absolute paths only (O_EXCL, 0600), outside workspace and artifact directory, checked before the authorization is
+  consumed (tests: `TestOutputFilesRefusedBeforeConsume`, end-to-end step 2a). Not with `--evaluation`.
+- Tests: both end-to-end tests meet skgate main's production invariants since skgate `7c1ec67c` (#13): `require_sbom`, `signatures.required`
+  and `provenance.required`. The fixture evidence carries the skil evidence-pipeline members and a skil.skill-bom/v1 SBOM of the real files; the
+  real-skil test signs the in-toto provenance with a separate builder key that skgate trusts as purpose `builder`. Before, both tests failed
+  at `skgate serve --production` startup against skgate main.
+
 ## Unreleased (E07)
 
 - `exec --production` refuses an Evaluation Authorization (`application/vnd.skeval.evaluation-authorization.v1+json`, bare or in the
