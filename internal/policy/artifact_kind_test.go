@@ -12,7 +12,7 @@ const pinDigest = "sha256:" // + 64 hex, see hookAuthz
 // hookAuthz turns the good skill authorization into what skgate issues for a hook: artifact_kind hook, one use, short life, digest pin.
 func hookAuthz(p map[string]any) {
 	p["artifact_kind"] = KindHook
-	p["executables"] = []map[string]any{{"command": "echo", "path": "/bin/echo", "sha256": pinDigest + strings.Repeat("c", 64)}}
+	p["executables"] = []map[string]any{{"command": "echo", "path": hostAbs("bin", "echo"), "sha256": pinDigest + strings.Repeat("c", 64)}}
 }
 
 func TestSkillAuthorizationHasNoArtifactKindMember(t *testing.T) {
@@ -53,7 +53,7 @@ func TestArtifactKindFailsClosed(t *testing.T) {
 		"hook without pin": {func(p map[string]any) { hookAuthz(p); delete(p, "executables") }, "not pinned by sha256"},
 		"hook with a path-only pin": {func(p map[string]any) {
 			hookAuthz(p)
-			p["executables"] = []map[string]any{{"command": "echo", "path": "/bin/echo"}}
+			p["executables"] = []map[string]any{{"command": "echo", "path": hostAbs("bin", "echo")}}
 		}, "not pinned by sha256"},
 	} {
 		_, err := VerifyAuthorizationV1(signAuthz(s, c.mutate), SingleKey(s.pub), "production", dig, "run-1", now)
