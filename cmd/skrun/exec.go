@@ -72,6 +72,7 @@ func execCmd(args []string) error {
 	pkgFile := fs.String("package", "", "production: the package archive (.tgz/.zip) the artifact directory was unpacked from; skrun verifies that unpacking it reproduces the directory digest the authorization binds (and its package_digest)")
 	allowUnpinned := fs.Bool("allow-unpinned-executables", false, "production: run a command although the authorization pins no executable for it (the binary is then whatever PATH resolves to; refused by default)")
 	prod := fs.Bool("production", false, "require production-grade isolation")
+	kindFlag := fs.String("artifact-kind", policy.KindSkill, "what this run executes: skill or hook. The execution authorization (artifact_kind) and the package (skill.yaml kind) must both be of this kind; a skill authorization never runs a hook and a hook authorization never runs a skill")
 	environment := fs.String("environment", "production", "environment this runtime serves; an authorization for another environment is refused (production mode); evaluation mode needs assurance-<name>")
 	evalMode := fs.Bool("evaluation", false, "evaluation mode: run ONE artifact tree once in the isolated assurance sandbox against a skeval Evaluation Authorization (no skgate decision; the receipt has mode \"evaluation\")")
 	evalAuthz := fs.String("evaluation-authorization", "", "evaluation: the signed Evaluation Authorization (DSSE application/vnd.skeval.evaluation-authorization.v1+json)")
@@ -88,6 +89,14 @@ func execCmd(args []string) error {
 	}
 	if *art == "" {
 		return errors.New("--artifact-dir is required")
+	}
+	if !policy.ValidArtifactKind(*kindFlag) {
+		return fmt.Errorf("--artifact-kind %q is unknown (want %s or %s)", *kindFlag, policy.KindSkill, policy.KindHook)
+	}
+	kindSet := false
+	fs.Visit(func(f *flag.Flag) { kindSet = kindSet || f.Name == "artifact-kind" })
+	if *evalMode && kindSet {
+		return errors.New("--artifact-kind is not accepted with --evaluation: an evaluation run authorizes no execution of any kind (the Evaluation Authorization binds the artifact tree)")
 	}
 	outs := outputFiles{stdout: *stdoutFile, stderr: *stderrFile}
 	if outs.requested() {
@@ -151,6 +160,13 @@ func execCmd(args []string) error {
 		}
 		if authz, err = policy.VerifyAuthorizationV1(data, ks, *environment, got, *runID, time.Now()); err != nil {
 			return fmt.Errorf("production mode authorization validation failed: %w", err)
+		}
+		// Artifact kind: the kind skgate signed, the kind this run was asked for and the kind the package declares must be one and the same.
+		if err := checkArtifactKind(*kindFlag, authz.Kind(), *art); err != nil {
+			return fmt.Errorf("production mode authorization validation failed: %w", err)
+		}
+		if *kindFlag == policy.KindHook && *allowUnpinned {
+			return errors.New("--allow-unpinned-executables is not accepted for a hook: a hook runs only the executable its authorization pins by digest")
 		}
 		pol = authz.Policy
 		token := os.Getenv("SKRUN_SKGATE_TOKEN")
@@ -231,6 +247,10 @@ func execCmd(args []string) error {
 			return errors.New("--policy is required")
 		}
 		if pol, err = policy.Load(*pp); err != nil {
+			return err
+		}
+		// Development has no authorization; the package must still be of the kind this run was asked for.
+		if err := checkArtifactKind(*kindFlag, *kindFlag, *art); err != nil {
 			return err
 		}
 	}
@@ -337,6 +357,22 @@ func execCmd(args []string) error {
 	}
 	fmt.Printf("receipt: %s\n", *receiptPath)
 	return errors.Join(runErr, outErr)
+}
+
+// checkArtifactKind refuses a run in which the requested kind (--artifact-kind), the kind of the authorization and the kind the package directory
+// declares are not all the same. Called before the authorization is consumed.
+func checkArtifactKind(requested, authorized, artifactDir string) error {
+	if authorized != requested {
+		return fmt.Errorf("artifact kind mismatch: the authorization is for a %s, this run is a %s execution (--artifact-kind); an authorization of one kind never authorizes the other", authorized, requested)
+	}
+	declared, err := artifact.DeclaredKind(artifactDir)
+	if err != nil {
+		return err
+	}
+	if declared != requested {
+		return fmt.Errorf("artifact kind mismatch: the package declares kind %s (skill.yaml), this run is a %s execution", declared, requested)
+	}
+	return nil
 }
 
 func v2Binding(a policy.AuthorizationPayloadV1, attempt, tenant, trace string) receipt.V2Binding {

@@ -171,7 +171,7 @@ func TestEndToEndRealSkilEvidence(t *testing.T) {
 		"assurance":    withReviewApproval(productionAssurance("0.1.0")),
 		"evaluation":   productionEvaluationPolicy(),
 		"signatures":   productionSignatures(),
-		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
+		"capabilities": map[string]any{"deny": []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"}, "approval_required": []string{"external_api", "filesystem_write"}},
 		"provenance":   productionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,

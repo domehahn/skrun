@@ -109,6 +109,11 @@ go install github.com/domehahn/skrun/cmd/skrun@latest
      decision is accepted (v1 compatibility).
    * The authorization pins the executable per command (`executables`: resolved path, sha256). skrun refuses, before consuming, when `PATH` resolves
      the command to another file or the binary changed; a command without a pin is refused unless `--allow-unpinned-executables`.
+   * `--artifact-kind skill|hook` (default `skill`): what this run executes. skgate signs the kind of the admitted package into the
+     authorization (`artifact_kind`: absent for a skill, `"hook"` for a hook; skillspec `docs/artifact-kinds.md`). skrun refuses, before
+     consuming, unless the signed kind, this flag and the kind the package declares (`skill.yaml` `kind:`, default skill) are the same: a skill
+     authorization never runs a hook and a hook authorization never runs a skill. A hook authorization must be single-use, live at most
+     5 minutes and pin every command by sha256; `--allow-unpinned-executables` is refused for a hook.
    * `--stdout-file /abs/out --stderr-file /abs/err` (optional): hands the command's output to the caller (a broker that must return a tool
      result). The receipt carries only `stdout_digest`/`stderr_digest`; the files hold exactly the bytes those digests cover (policy-truncated),
      so the caller binds what it read to the signed receipt by recomputing sha256. Each path must be absolute and new (created `O_EXCL`, mode

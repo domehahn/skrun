@@ -59,6 +59,8 @@ type AuthorizationPayloadV1 struct {
 	Policy         Policy   `json:"runtime_policy"`
 	// Executables pins each authorized command to the binary skrun must execute (resolved path, optional sha256).
 	Executables []ExecutablePin `json:"executables,omitempty"`
+	// ArtifactKind is absent for a skill and "hook" for a hook (artifact_kind.go). Read it through Kind().
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 }
 
 // Expiry returns the parsed expires_at.
@@ -162,6 +164,15 @@ func VerifyAuthorizationV1(data []byte, ks KeySet, expectedEnvironment, artifact
 			return zero, fmt.Errorf("execution authorization pins command %q twice", pin.Command)
 		}
 		seen[pin.Command] = true
+	}
+	kind, err := kindOfWire(p.ArtifactKind)
+	if err != nil {
+		return zero, fmt.Errorf("execution authorization: %w", err)
+	}
+	if kind == KindHook {
+		if err := checkHookAuthorization(p, iss, exp); err != nil {
+			return zero, fmt.Errorf("execution authorization: %w", err)
+		}
 	}
 	return p, nil
 }

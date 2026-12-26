@@ -53,6 +53,8 @@ type DecisionPayloadV1 struct {
 	IssuedBy       string `json:"issued_by"`
 	KeyID          string `json:"key_id"`
 	Policy         Policy `json:"runtime_policy"`
+	// ArtifactKind is absent for a skill and "hook" for a hook (artifact_kind.go). Read it through Kind().
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 }
 
 // KeyIDOf is skgate's key id convention: "sha256:" + hex(sha256(raw public key)).
@@ -199,6 +201,9 @@ func checkDecisionPayload(p DecisionPayloadV1, key TrustedKey, expectedEnvironme
 	}
 	if err := p.Policy.Validate(); err != nil {
 		return fmt.Errorf("decision runtime_policy: %w", err)
+	}
+	if _, err := kindOfWire(p.ArtifactKind); err != nil {
+		return fmt.Errorf("decision: %w", err)
 	}
 	return nil
 }

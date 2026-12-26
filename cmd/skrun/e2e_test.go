@@ -92,6 +92,12 @@ func freeAddr(t *testing.T) string {
 // makeEvidence returns the signed security evidence envelope for digest and the PEM of the key that signed it.
 func makeEvidence(t *testing.T, tmp, artDir, digest string) (map[string]any, string) {
 	t.Helper()
+	return makeEvidenceOf(t, tmp, artDir, digest, "compiled-skill", "evidence-key")
+}
+
+// makeEvidenceOf is makeEvidence for a given signed subject.artifact_type ("hook-package" for a hook) and evidence key id.
+func makeEvidenceOf(t *testing.T, tmp, artDir, digest, artifactType, keyID string) (map[string]any, string) {
+	t.Helper()
 	if c := os.Getenv("SKRUN_E2E_EVIDENCE_CMD"); c != "" {
 		out := filepath.Join(tmp, "evidence")
 		_ = os.MkdirAll(out, 0o755)
@@ -117,7 +123,7 @@ func makeEvidence(t *testing.T, tmp, artDir, digest string) (map[string]any, str
 	ev := map[string]any{
 		"schema_version": "1.0", "provider": "skil", "provider_version": "0.6.0",
 		// tree_digest: production requires the signed evidence to name the unpacked tree skrun binds (here the directory IS the artifact)
-		"subject":      map[string]any{"digest": digest, "tree_digest": digest, "artifact_type": "compiled-skill", "name": "e2e"},
+		"subject":      map[string]any{"digest": digest, "tree_digest": digest, "artifact_type": artifactType, "name": "e2e"},
 		"scan":         map[string]any{"status": "PASS", "verdict": "CLEAR", "critical_count": 0, "high_count": 0, "medium_count": 0, "low_count": 0},
 		"verification": map[string]any{"declared_vs_observed_match": true, "mismatches": []string{}},
 		"assurance":    map[string]any{"closure_state": "SAFE", "completeness_classification": "FULL", "completion_ratio": 1},
@@ -132,7 +138,7 @@ func makeEvidence(t *testing.T, tmp, artDir, digest string) (map[string]any, str
 	paeB := append([]byte(fmt.Sprintf("DSSEv1 %d %s %d ", len(typ), typ, len(raw))), raw...)
 	sig := ed25519.Sign(priv, paeB)
 	env := map[string]any{"payloadType": typ, "payload": base64.StdEncoding.EncodeToString(raw),
-		"signatures": []map[string]string{{"keyid": "evidence-key", "sig": base64.StdEncoding.EncodeToString(sig)}}}
+		"signatures": []map[string]string{{"keyid": keyID, "sig": base64.StdEncoding.EncodeToString(sig)}}}
 	return env, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
 
@@ -220,7 +226,7 @@ func TestEndToEndProductionExecution(t *testing.T) {
 		"assurance":    productionAssurance("0.6.0"),
 		"evaluation":   productionEvaluationPolicy(),
 		"signatures":   productionSignatures(),
-		"capabilities": map[string]any{"deny": []string{"arbitrary_shell"}, "approval_required": []string{}},
+		"capabilities": map[string]any{"deny": []string{"arbitrary_shell", "unrestricted_network", "unrestricted_secret_access"}, "approval_required": []string{"external_api", "filesystem_write"}},
 		"provenance":   productionProvenance(),
 		"risk":         map[string]any{"maximum": "medium"},
 		"runtime": map[string]any{"allowed_commands": []string{"echo", "sleep"}, "allowed_secrets": []string{}, "allow_workspace_write": false, "allow_network": false, "timeout_seconds": 20, "max_output_bytes": 4096,
