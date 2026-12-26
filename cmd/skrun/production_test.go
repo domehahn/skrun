@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,11 +33,20 @@ type prodFixture struct {
 
 func newProdFixture(t *testing.T, mutate func(map[string]any)) prodFixture {
 	t.Helper()
+	return newProdFixtureWith(t, nil, mutate)
+}
+
+// newProdFixtureWith is newProdFixture with a hook that adds files to the artifact directory before it is digested.
+func newProdFixtureWith(t *testing.T, prepare func(artifactDir string), mutate func(map[string]any)) prodFixture {
+	t.Helper()
 	dir := t.TempDir()
 	f := prodFixture{dir: dir, art: filepath.Join(dir, "art"), ws: filepath.Join(dir, "ws"), consumes: &atomic.Int32{}}
 	_ = os.MkdirAll(f.art, 0o755)
 	_ = os.MkdirAll(f.ws, 0o755)
 	_ = os.WriteFile(filepath.Join(f.art, "SKILL.md"), []byte("# s\n"), 0o644)
+	if prepare != nil {
+		prepare(f.art)
+	}
 	d, err := artifact.DigestDirectory(f.art)
 	if err != nil {
 		t.Fatal(err)
@@ -289,6 +299,10 @@ func TestOutputFilesRefusedBeforeConsume(t *testing.T) {
 	if err := os.Symlink(filepath.Join(out, "nowhere"), dangling); err != nil {
 		t.Skip("symlinks unavailable:", err)
 	}
+	missing := "no such file" // the operating system's words for a parent directory that does not exist
+	if runtime.GOOS == "windows" {
+		missing = "cannot find the file"
+	}
 	cases := []struct {
 		name string
 		args []string
@@ -300,7 +314,7 @@ func TestOutputFilesRefusedBeforeConsume(t *testing.T) {
 		{"inside the workspace", []string{"--stdout-file", filepath.Join(f.ws, "out")}, "inside"},
 		{"inside the artifact dir", []string{"--stderr-file", filepath.Join(f.art, "err")}, "inside"},
 		{"same file", []string{"--stdout-file", filepath.Join(out, "o"), "--stderr-file", filepath.Join(out, "o")}, "must differ"},
-		{"missing parent", []string{"--stdout-file", filepath.Join(out, "no", "o")}, "no such file"},
+		{"missing parent", []string{"--stdout-file", filepath.Join(out, "no", "o")}, missing},
 	}
 	for _, c := range cases {
 		err := f.exec(append([]string{"--sign-key-file", f.key}, c.args...)...)

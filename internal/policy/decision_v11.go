@@ -113,6 +113,8 @@ func BindDecisionToAuthorization(d DecisionPayloadV1, a AuthorizationPayloadV1) 
 		return errors.New("the decision and the authorization name different environments or tenants")
 	case d.ArtifactDigest != a.ArtifactDigest:
 		return errors.New("the decision and the authorization bind different artifacts")
+	case d.Kind() != a.Kind():
+		return errKindUnbound
 	}
 	dAdm := d.PackageDigest
 	if dAdm == "" {
