@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -298,6 +299,10 @@ func TestOutputFilesRefusedBeforeConsume(t *testing.T) {
 	if err := os.Symlink(filepath.Join(out, "nowhere"), dangling); err != nil {
 		t.Skip("symlinks unavailable:", err)
 	}
+	missing := "no such file" // the operating system's words for a parent directory that does not exist
+	if runtime.GOOS == "windows" {
+		missing = "cannot find the file"
+	}
 	cases := []struct {
 		name string
 		args []string
@@ -309,7 +314,7 @@ func TestOutputFilesRefusedBeforeConsume(t *testing.T) {
 		{"inside the workspace", []string{"--stdout-file", filepath.Join(f.ws, "out")}, "inside"},
 		{"inside the artifact dir", []string{"--stderr-file", filepath.Join(f.art, "err")}, "inside"},
 		{"same file", []string{"--stdout-file", filepath.Join(out, "o"), "--stderr-file", filepath.Join(out, "o")}, "must differ"},
-		{"missing parent", []string{"--stdout-file", filepath.Join(out, "no", "o")}, "no such file"},
+		{"missing parent", []string{"--stdout-file", filepath.Join(out, "no", "o")}, missing},
 	}
 	for _, c := range cases {
 		err := f.exec(append([]string{"--sign-key-file", f.key}, c.args...)...)
