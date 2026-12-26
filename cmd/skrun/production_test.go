@@ -32,11 +32,20 @@ type prodFixture struct {
 
 func newProdFixture(t *testing.T, mutate func(map[string]any)) prodFixture {
 	t.Helper()
+	return newProdFixtureWith(t, nil, mutate)
+}
+
+// newProdFixtureWith is newProdFixture with a hook that adds files to the artifact directory before it is digested.
+func newProdFixtureWith(t *testing.T, prepare func(artifactDir string), mutate func(map[string]any)) prodFixture {
+	t.Helper()
 	dir := t.TempDir()
 	f := prodFixture{dir: dir, art: filepath.Join(dir, "art"), ws: filepath.Join(dir, "ws"), consumes: &atomic.Int32{}}
 	_ = os.MkdirAll(f.art, 0o755)
 	_ = os.MkdirAll(f.ws, 0o755)
 	_ = os.WriteFile(filepath.Join(f.art, "SKILL.md"), []byte("# s\n"), 0o644)
+	if prepare != nil {
+		prepare(f.art)
+	}
 	d, err := artifact.DigestDirectory(f.art)
 	if err != nil {
 		t.Fatal(err)
